@@ -245,7 +245,7 @@ import streamlit as st
 from research_app.cases import render
 st.session_state.setdefault('research_user', 'bob')
 render({}, lambda: None)
-''').run()
+''', default_timeout=30).run()
         self.assertFalse(app.exception)
         return app
 

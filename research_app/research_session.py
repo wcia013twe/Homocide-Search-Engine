@@ -91,6 +91,17 @@ class ResearchSession:
         }, as_node="inspect_results")
         return self._invoke(None, config)
 
+    def retry(self, session_id, researcher, query, provider="Exa"):
+        """Continue saved work; never replay completed steps or decide a review."""
+        config = self._config(session_id)
+        if not self.graph.get_state(config).values:
+            return self.start(session_id, researcher, query, provider, automatic_searches=True)
+        snapshot = self.inspect(session_id, researcher)
+        if not snapshot.next or any(task.interrupts for task in snapshot.tasks):
+            return snapshot.values
+        self.actor[0] = researcher
+        return self._invoke(None, config)
+
     def finalize(self, session_id, researcher, decision):
         """Release an old coding interrupt without making human coding decisions."""
         snapshot = self.inspect(session_id, researcher)

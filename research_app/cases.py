@@ -52,7 +52,9 @@ def _render(store):
         st.session_state['case_tabs_' + requested] = st.session_state.pop('case_tab_to_open', 'Investigations')
     selected = st.session_state.get('case_workspace_id')
     if selected:
-        _detail(store, store.get(selected))
+        with st.spinner('Loading case…', show_time=True):
+            case = store.get(selected)
+        _detail(store, case)
     else:
         _library(store)
 
@@ -69,7 +71,8 @@ def _library(store):
     status_filter = status.selectbox('Case status', ['All statuses', 'Open', 'Closed'], key='case_status',
                                     help='Closed means the current revision is approved. New findings or changes require review again.')
     st.markdown('<style>[class*="st-key-approved_case_"] {background-color:#F5F7F8}</style>', unsafe_allow_html=True)
-    cases = store.list_cases(mine)
+    with st.spinner('Loading cases…', show_time=True):
+        cases = store.list_cases(mine)
     approved = lambda case: case.get('approved_revision') == case['revision']
     metrics[0].metric('Total cases', len(cases))
     metrics[1].metric('Open cases', sum(not approved(case) for case in cases))
@@ -123,18 +126,21 @@ def _investigations(case, active):
     selected = next((task for task in tasks if task['id'] == st.session_state.get(key)), None)
     selected = selected or (tasks[0] if tasks else None)
     polling = bool(active and selected and selected['status'] in ('queued', 'running'))
+    first_render = True
 
     @st.fragment(run_every='2s' if polling else None)
     def content():
-        tasks = list_case_tasks(case['id'])
-        st.caption(f"{len(tasks)} team investigation{'s' if len(tasks) != 1 else ''}")
-        if not tasks:
+        nonlocal first_render
+        current_tasks = tasks if first_render else list_case_tasks(case['id'])
+        first_render = False
+        st.caption(f"{len(current_tasks)} team investigation{'s' if len(current_tasks) != 1 else ''}")
+        if not current_tasks:
             st.info('No investigations yet. Start an investigation for this case.')
             return
         key = 'case_investigation_' + case['id']
-        by_id = {task['id']: task for task in tasks}
+        by_id = {task['id']: task for task in current_tasks}
         if st.session_state.get(key) not in by_id:
-            st.session_state[key] = tasks[0]['id']
+            st.session_state[key] = current_tasks[0]['id']
         selected = st.selectbox('Investigation', list(by_id), key=key,
             format_func=lambda task_id: by_id[task_id]['query'] + ' · ' + submitted_text(by_id[task_id])
                 + ' · ' + by_id[task_id]['status'].replace('_', ' ').capitalize())

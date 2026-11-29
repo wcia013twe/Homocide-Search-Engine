@@ -21,16 +21,15 @@ def _error_hint():
         if key not in st.session_state.get("issue_prompted_errors", set()) and not st.session_state.get("issue_dialog_open"):
             st.session_state.setdefault("issue_prompted_errors", set()).add(key)
             st.session_state["issue_dialog_open"] = True
-            st.session_state["issue_dialog_rendered"] = True
-            _report_dialog()
+            # Dialogs belong to the full render, not a timed sidebar fragment.
+            st.rerun(scope="app")
 
 
 def render():
-    st.session_state["issue_dialog_rendered"] = False
     _error_hint()
     if st.button("Report issue", icon=":material/bug_report:", key="issue_open"):
         st.session_state["issue_dialog_open"] = True
-    if st.session_state.get("issue_dialog_open") and not st.session_state.get("issue_dialog_rendered"):
+    if st.session_state.get("issue_dialog_open"):
         _report_dialog()
 
 

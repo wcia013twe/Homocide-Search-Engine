@@ -77,6 +77,26 @@ class WorkerDatabaseTests(TestCase):
         with tasks.connection() as conn:
             self.assertEqual(conn.execute("SELECT count(*) AS n FROM investigation_commands WHERE kind='resume'").fetchone()['n'], 0)
 
+    def test_stopped_investigation_recovery_is_owner_scoped_and_queues_once(self):
+        for status in ('failed', 'interrupted'):
+            with self.subTest(status=status):
+                with tasks.connection() as conn:
+                    finish(conn, claim(conn), status, 'Stopped before completing the command')
+                saved = tasks.get_task('a', 'alice')
+                with self.assertRaises(ValueError):
+                    tasks.enqueue('a', 'bob', 'resume', {'action': 'retry'})
+                with self.assertRaises(ConflictError):
+                    tasks.enqueue('a', 'alice', 'resume', {'action': 'retry'}, expected_revision=saved['revision'] - 1)
+                def queue(_):
+                    try:
+                        return tasks.enqueue('a', 'alice', 'resume', {'action': 'retry'}, expected_revision=saved['revision'])
+                    except ConflictError:
+                        return None
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    queued = list(pool.map(queue, range(2)))
+                self.assertEqual(sum(item is not None for item in queued), 1)
+                self.assertEqual(tasks.get_task('a', 'alice')['status'], 'queued')
+
     def test_publication_retries_only_failed_or_interrupted_receipts(self):
         key = tasks.enqueue_publication('case-a', 1, 'alice')
         self.assertEqual(tasks.enqueue_publication('case-a', 1, 'alice'), key)

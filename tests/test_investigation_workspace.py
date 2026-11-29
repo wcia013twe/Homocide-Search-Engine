@@ -2,7 +2,7 @@
 from contextlib import contextmanager
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from streamlit.testing.v1 import AppTest
 
@@ -95,6 +95,34 @@ render_live(st.session_state['task'], case_id='case')
         self.assertTrue(any('Saved evidence is preserved' in item.value for item in app.error))
         self.assertIn('Search 1: Earlier search', [item.label for item in app.expander])
 
+    def test_failed_or_interrupted_owner_can_resume_with_revision_guard(self):
+        for status in ('failed', 'interrupted'):
+            with self.subTest(status=status):
+                app, task, session = self.view(status=status)
+                self.run_view(app, task, session)
+                self.assertIn('Resume investigation', [button.label for button in app.button])
+                with patch('research_app.review_controls.enqueue') as enqueue:
+                    app.button(key='retry_investigation_run').click()
+                    self.run_view(app, task, session)
+                enqueue.assert_called_once_with('run', 'alice', 'resume', {'action': 'retry'}, expected_revision=4)
+                task['status'] = 'queued'
+                self.run_view(app, task, session)
+                self.assertNotIn('Resume investigation', [button.label for button in app.button])
+
+    def test_other_researcher_cannot_resume_failed_investigation(self):
+        app, task, session = self.view(actor='bob', status='failed')
+        self.run_view(app, task, session)
+        self.assertNotIn('Resume investigation', [button.label for button in app.button])
+        self.assertTrue(any('owner can resume' in item.value for item in app.caption))
+
+    def test_resume_is_available_even_when_no_checkpoint_can_be_read(self):
+        app, task, session = self.view(status='failed')
+        @contextmanager
+        def missing(*args, **kwargs):
+            yield SimpleNamespace(inspect=Mock(side_effect=ValueError('Session does not exist.')))
+        self.run_view(app, task, missing)
+        self.assertIn('Resume investigation', [button.label for button in app.button])
+
     def test_case_selection_is_preserved_when_new_tasks_arrive(self):
         tasks = [dict(id='new', query='New investigation', status='running'),
                  dict(id='old', query='Selected investigation', status='finished')]
@@ -104,10 +132,11 @@ from research_app.cases import _investigations
 _investigations({'id': 'case'}, active=True)
 ''')
         app.session_state['case_investigation_case'] = 'old'
-        with patch('research_app.cases.list_case_tasks', return_value=tasks), \
+        with patch('research_app.cases.list_case_tasks', return_value=tasks) as list_tasks, \
              patch('research_app.investigation_detail.render_live') as render:
             app.run(timeout=30)
             self.assertFalse(app.exception)
             self.assertEqual(render.call_args.args[0]['id'], 'old')
+            list_tasks.assert_called_once_with('case')
             app.run(timeout=30)
             self.assertEqual(render.call_args.args[0]['id'], 'old')

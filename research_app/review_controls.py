@@ -4,6 +4,17 @@ import streamlit as st
 from research_app.investigation_tasks import enqueue, get_task
 
 
+def render_retry_controls(task):
+    if task['actor'] != st.session_state['research_user']:
+        st.caption('The investigation owner can resume this investigation.')
+        return
+    st.caption('Resume from saved progress. An unfinished search or model call may need to run again.')
+    if st.button('Resume investigation', key='retry_investigation_' + task['id']):
+        enqueue(task['id'], task['actor'], 'resume', {'action': 'retry'}, expected_revision=task['revision'])
+        st.session_state['workspace_notice'] = 'Investigation queued to continue from saved progress.'
+        st.rerun()
+
+
 def render_review_controls(task, snapshot):
     pending = [item.value for item in snapshot.tasks for item in item.interrupts]
     if not pending:

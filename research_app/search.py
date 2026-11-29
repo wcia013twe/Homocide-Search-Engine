@@ -26,7 +26,8 @@ def render(workspace: dict, save):
     if configured and not st.session_state.get('investigation_case_id'):
         try:
             from research_app.collaboration import CaseStore
-            cases = CaseStore(st.session_state['research_user']).list_cases()
+            with st.spinner('Loading cases…', show_time=True):
+                cases = CaseStore(st.session_state['research_user']).list_cases()
         except Exception as issue_exc:
             capture_error(issue_exc, "search.render")
             cases_available = False

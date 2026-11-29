@@ -11,6 +11,18 @@ from research_app.search_provider import SearchResponse, SearchResult
 
 
 class SQLiteAuditTests(unittest.TestCase):
+    def test_result_batch_preserves_order_ids_and_literal_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = SQLiteSearchAuditStore(directory)
+            results = tuple(SearchResult(f"Report {i}'s ?", f'https://example.invalid/{i}', 'Quoted ? evidence')
+                            for i in range(10))
+            response = SearchResponse('exa', 'seed', {}, {}, results)
+            record = store.record(response, 'alice')
+            with store._connection() as conn:
+                rows = conn.execute('SELECT search_result_id,result_rank,title,snippet FROM search_results ORDER BY result_rank').fetchall()
+            self.assertEqual(rows, [(record.search_result_ids[i], i + 1, result.title, result.snippet)
+                                    for i, result in enumerate(results)])
+
     def test_graph_roundtrip_persists_results_and_triage_for_both_providers(self):
         for provider in ("Exa", "Brave"):
             with self.subTest(provider=provider), tempfile.TemporaryDirectory() as directory:

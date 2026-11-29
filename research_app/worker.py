@@ -84,13 +84,24 @@ def execute(command):
             conn.execute('UPDATE investigation_tasks SET stage=%s,heartbeat_at=now() WHERE id=%s AND actor=%s',
                          [stage, task['id'], actor])
     with open_hosted_session(key, report_stage=report_stage, investigation_id=task['id'], model_endpoint=task.get('model_endpoint')) as session:
+        saved_evidence = None
         def progress(snapshot):
-            persist_progress(task['id'], actor, snapshot)
+            nonlocal saved_evidence
+            evidence = tuple(snapshot.values.get(name) for name in ('sources', 'profile', 'field_decisions'))
+            if evidence != saved_evidence:
+                persist_progress(task['id'], actor, snapshot)
+                saved_evidence = evidence
+            else:
+                # Planning/status-only checkpoints already have registered evidence.
+                report_stage(snapshot.next[0] if snapshot.next else snapshot.values.get('status', 'finished'))
         session.progress = progress
         if command['kind'] == 'start':
             session.start(key, actor, task['query'], task.get('search_provider') or 'Exa', automatic_searches=True)
         elif command['kind'] == 'resume':
-            session.resume(key, actor, payload)
+            if payload == {'action': 'retry'}:
+                session.retry(key, actor, task['query'], task.get('search_provider') or 'Exa')
+            else:
+                session.resume(key, actor, payload)
         elif command['kind'] == 'finalize':
             session.finalize(key, actor, payload)
         else:

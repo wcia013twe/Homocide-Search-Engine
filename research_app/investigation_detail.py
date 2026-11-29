@@ -27,6 +27,8 @@ def render_live(task, case_id=None):
                 'investigation_id': task['id'], 'frames': [],
             }
             st.error(task.get('error') or 'Research stopped unexpectedly. Saved evidence is preserved. Use Submit issue to report this investigation.')
+            from research_app.review_controls import render_retry_controls
+            render_retry_controls(task)
         elif task['status'] == 'queued':
             return
         elif task['status'] == 'saved':

@@ -21,6 +21,38 @@ def triage():
 
 
 class ResearchSessionTests(unittest.TestCase):
+    def test_retry_failed_triage_reuses_saved_search_after_reopening_session(self):
+        with tempfile.TemporaryDirectory() as directory:
+            search = Mock(return_value=response('seed'))
+            with open_session(directory, Mock(side_effect=ValueError('Invalid model output')), search) as session:
+                with self.assertRaisesRegex(ValueError, 'Invalid model output'):
+                    session.start('recover', 'researcher', 'seed')
+                saved = session.inspect('recover', 'researcher')
+                self.assertIn('inspect_results', saved.next)
+                run_id = saved.values['search_run_id']
+            model = Mock(return_value=triage())
+            with open_session(directory, model, search) as session:
+                with self.assertRaisesRegex(ValueError, 'another researcher'):
+                    session.retry('recover', 'other', 'seed')
+                resumed = session.retry('recover', 'researcher', 'seed')
+                self.assertEqual(resumed['search_run_id'], run_id)
+                self.assertEqual(resumed['search_count'], 1)
+                self.assertTrue(any(task.interrupts for task in session.inspect('recover', 'researcher').tasks))
+                # A recovered review pause must not make a decision on the researcher's behalf.
+                session.retry('recover', 'researcher', 'seed')
+            search.assert_called_once()
+            model.assert_called_once()
+
+    def test_retry_without_checkpoint_starts_same_investigation_and_completed_work_is_not_replayed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            search = Mock(return_value=SearchResponse('exa', 'seed', {}, {}, ()))
+            with open_session(directory, Mock(), search) as session:
+                result = session.retry('recover', 'researcher', 'seed')
+                self.assertEqual(result['status'], 'no_results')
+                session.retry('recover', 'researcher', 'seed')
+                self.assertEqual(session.inspect('recover', 'researcher').values['search_count'], 1)
+            search.assert_called_once()
+
     def test_automatic_search_skips_repeated_proposal_and_obeys_budget(self):
         def assess(query, results):
             output = triage()

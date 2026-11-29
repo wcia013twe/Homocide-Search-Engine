@@ -19,6 +19,7 @@ def render(workspace: dict, save):
 5. In the case **Review** tab, choose among findings from all investigations, resolve conflicting values, and approve the final coding for Dataset.
 ''')
         st.caption('Search results and extracted claims need review. Open the original sources and compare supporting passages before accepting a finding.')
+        st.write('If an investigation fails or is interrupted, its owner can select **Resume investigation** in the case Investigations tab. Saved progress is retained; the unfinished step may repeat a search or model call. Deliberately finished investigations are not reopened.')
     with review:
         st.subheader('Bring findings into a shared case')
         st.markdown('''

@@ -3,9 +3,58 @@ import unittest
 from unittest.mock import Mock, patch
 
 from research_app.research_triage import DatabricksTriage, PROMPT_VERSION
+from research_app.research_agent import build_research_graph
+from research_app.search_provider import SearchResponse, SearchResult
 
 
 class DatabricksTriageTests(unittest.TestCase):
+    @patch("databricks.sdk.WorkspaceClient")
+    @patch("research_app.research_triage.requests.post")
+    def test_incomplete_assessments_get_one_correction_and_both_calls_are_metered(self, post, client):
+        client.return_value.config.host = "https://workspace.example"
+        invalid = {"assessments": [], "next_queries": []}
+        valid = {"assessments": [{"result_rank": 1, "label": "uncertain", "reason": "Insufficient excerpt",
+                                  "duplicate_of_rank": None}], "next_queries": []}
+        def response(output):
+            value = Mock()
+            value.json.return_value = {"choices": [{"finish_reason": "stop", "message": {
+                "content": json.dumps(output)}}], "usage": {"total_tokens": 100}}
+            return value
+        post.side_effect = [response(invalid), response(valid)]
+        usage = Mock()
+        search = Mock(return_value=SearchResponse("Exa", "seed", {}, {}, (
+            SearchResult("Fixture", "https://example.invalid", "Insufficient excerpt"),)))
+        state = build_research_graph(search=search, triage=DatabricksTriage("model", usage=usage)).invoke({"query": "seed"})
+        result = state["triage"]
+        self.assertEqual(state["status"], "awaiting_review")
+        search.assert_called_once()
+        self.assertEqual(result["assessments"], valid["assessments"])
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(usage.call_count, 2)
+        self.assertEqual(usage.return_value.call_count, 2)
+        self.assertIn("Missing ranks: [1]", result["correction_attempts"][0]["validation_error"])
+        self.assertIn("Missing ranks: [1]", post.call_args.kwargs["json"]["messages"][-1]["content"])
+        self.assertEqual(len(result["correction_attempts"][0]["model_input"]["messages"]), 2)
+
+    @patch("databricks.sdk.WorkspaceClient")
+    @patch("research_app.research_triage.requests.post")
+    def test_repeated_invalid_output_fails_after_exactly_two_calls(self, post, client):
+        client.return_value.config.host = "https://workspace.example"
+        post.return_value.json.return_value = {"choices": [{"finish_reason": "stop", "message": {
+            "content": json.dumps({"assessments": [], "next_queries": []})}}]}
+        with self.assertRaisesRegex(ValueError, "after one correction.*Missing ranks: \\[1\\]"):
+            DatabricksTriage("model")("seed", [{"result_rank": 1}])
+        self.assertEqual(post.call_count, 2)
+
+    @patch("databricks.sdk.WorkspaceClient")
+    @patch("research_app.research_triage.requests.post")
+    def test_transport_errors_are_not_retried(self, post, client):
+        client.return_value.config.host = "https://workspace.example"
+        post.side_effect = TimeoutError("network timeout")
+        with self.assertRaises(TimeoutError):
+            DatabricksTriage("model")("seed", [{"result_rank": 1}])
+        post.assert_called_once()
+
     @patch("databricks.sdk.WorkspaceClient")
     @patch("research_app.research_triage.requests.post")
     def test_planner_accepts_queries_without_reassessing_results(self, post, client):

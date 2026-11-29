@@ -76,3 +76,11 @@ Deployed successfully as `01f1e91d2fe01648be89e1c8da90a10a` on 2026-11-25.
 The direct-fragment opening refinement is deployed as `01f1e91dcebb17d5a990f4442aff70fe` (`issue-reporting-v3.1`); its delta is in `hosting/issue-autoprompt-fix-deployed.patch`.
 
 Live verification confirmed that opening a recorded failed investigation automatically opens one report dialog with error attachment available. After dismissal, the dialog remains closed across monitoring refreshes and the sidebar hint remains visible. Initial page load with historical failures stays quiet. No report or GitHub issue was submitted during this check.
+
+## Browser regression fix — 2026-11-25
+
+The current source keeps the three-second error monitor, but it requests a full app rerun before opening a new automatic dialog. The dialog is mounted by the app render rather than inside the timed sidebar fragment. This replaces the direct-fragment refinement above after browser testing observed a blank-page `Cannot set a node at a delta path` crash while opening a failed investigation. The original crash was intermittent; the fragment interaction is a suspected cause, not a proven upstream diagnosis. Dismissal and once-per-error prompting remain unchanged.
+
+Model triage now permits one corrective model call after invalid completed JSON or assessment validation. The correction includes validation feedback and the existing result ranks; it does not repeat the search. Both calls are metered, and a successful correction retains the rejected exchange in the saved triage artifact. A second invalid response still fails with useful rank diagnostics. Transport failures and truncated responses are not automatically replayed.
+
+These changes are local source changes until explicitly deployed. Existing failed investigations are not resumed automatically.

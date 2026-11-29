@@ -176,6 +176,29 @@ render()
         self.assertEqual(len(app.text_area), 0)
         self.assertFalse(app.exception)
 
+    def test_automatic_dialog_is_mounted_by_the_app_not_the_polling_fragment(self):
+        from research_app.issue_ui import _report_dialog
+        from streamlit.runtime.scriptrunner_utils.script_run_context import ThreadState
+
+        owners = []
+        def show_dialog():
+            owners.append(ThreadState.get().fragment_id)
+            return _report_dialog()
+
+        source = """import streamlit as st
+from research_app.issue_ui import render
+st.session_state.setdefault('issue_last_error', {'operation': 'cases.render', 'error_type': 'RuntimeError', 'frames': []})
+with st.sidebar:
+    render()
+st.title('Research remains available')
+"""
+        with patch('research_app.issue_ui._report_dialog', side_effect=show_dialog):
+            app = AppTest.from_string(source, default_timeout=30).run()
+        self.assertFalse(app.exception)
+        self.assertEqual(owners, [None])
+        self.assertEqual(len(app.text_area), 1)
+        self.assertEqual(app.title[0].value, 'Research remains available')
+
     def test_new_worker_failure_is_detected_but_old_failures_are_quiet(self):
         with patch('streamlit.session_state', {} ) as state:
             observe_task_status({'id': 'old-run', 'status': 'failed'})

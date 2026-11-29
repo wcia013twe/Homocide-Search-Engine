@@ -1,5 +1,31 @@
 # Investigation workspace consolidation
 
+## Execution time and research budget
+
+Automatic research uses three **rounds**, not three individual searches. The initial search can be followed by up to three queries in each later round, for at most seven searches. Each search collects sources, extracts and validates claims against the accumulated collection, and saves a checkpoint. Model and source latency therefore remains part of a full investigation even when the page is responsive.
+
+Search audit results are inserted as one parameterized batch: the Databricks connector implements `executemany` as separate sequential requests. The worker registers evidence only when sources, profile, or decision history changes, plus a final registration before projecting the completed case. Planning/status-only checkpoints still update progress without rewriting identical evidence. Evidence/document identity locking, checkpoint persistence, and final publication validation remain in place.
+
+Local WSL startup should use a Linux-native virtual environment; Python/Streamlit source inspection on a Windows-mounted environment adds substantial filesystem overhead. Read-pool acquisition allows 30 seconds for cold credential/connection establishment. Warm page time and research duration should be measured separately.
+
+## Resume a stopped investigation
+
+Failed and interrupted investigations offer **Resume investigation** to their owner.
+The existing durable queue records an explicit `resume` command with `action: retry`;
+no command-kind migration is needed. Enqueue checks ownership, current revision,
+stopped status, and the absence of another active command inside the transaction.
+The worker keeps the same investigation ID, provider, model, and checkpoint. It
+continues pending graph work without repeating completed nodes. A saved human
+review pause is restored without inventing a decision; a completed checkpoint only
+needs its projection repaired. If no checkpoint exists, initialization uses the same
+investigation. Deliberately finished runs cannot queue this recovery action.
+
+An unfinished node can repeat a provider/model call if it stopped after contacting
+the service but before saving its result. Recovery is always an explicit researcher
+action. Deploy the UI and worker source together before using this command.
+
+## Shared workspace
+
 Search now only submits research requests. Submission opens the linked case's
 Investigations tab with the new investigation selected. An investigation selector
 replaces the repeated cards and second detail view.

@@ -16,7 +16,7 @@ from research_app.repository import ConflictError
 # included in wall time, but excluded from queue and worker time.
 TASK_TIMING = '''SELECT t.*, timing.* FROM investigation_tasks t
     LEFT JOIN LATERAL (
-        SELECT min(finished_at) FILTER (WHERE kind='start' AND status='succeeded') AS first_review_at,
+        SELECT min(finished_at) FILTER (WHERE kind IN ('start','resume') AND status='succeeded') AS first_review_at,
             max(finished_at) AS last_finished_at,
             coalesce(sum(extract(epoch FROM coalesce(finished_at,now())-started_at))
                 FILTER (WHERE started_at IS NOT NULL),0)::double precision AS worker_seconds,
@@ -75,7 +75,7 @@ def _read_pool(endpoint, host, database, user):
     pool = ConnectionPool(connection_class=LakebaseConnection,
         kwargs=dict(host=host, dbname=database, user=user, sslmode='require',
                     autocommit=True, row_factory=dict_row, connect_timeout=10, prepare_threshold=0),
-        min_size=0, max_size=4, timeout=10, max_idle=300, max_lifetime=3300,
+        min_size=0, max_size=4, timeout=30, max_idle=300, max_lifetime=3300,
         check=ConnectionPool.check_connection, open=True)
     atexit.register(pool.close)
     return pool
@@ -130,8 +130,10 @@ def enqueue(investigation_id, actor, kind, payload=None, expected_revision=None,
             raise ValueError('Investigation not found.')
         if expected_revision is not None and task['revision'] != expected_revision:
             raise ConflictError('Investigation changed. Reload before submitting review.')
-        if task['status'] != 'awaiting_review':
-            raise ConflictError('Investigation is not awaiting review.')
+        recovering = kind == 'resume' and payload == {'action': 'retry'}
+        allowed = ('failed', 'interrupted') if recovering else ('awaiting_review',)
+        if task['status'] not in allowed:
+            raise ConflictError('Investigation is not stopped.' if recovering else 'Investigation is not awaiting review.')
         if conn.execute("SELECT 1 FROM investigation_commands WHERE investigation_id=%s AND status IN ('queued','running')", [investigation_id]).fetchone():
             raise ConflictError('An investigation command is already queued or running.')
         key = command_id or str(uuid4())

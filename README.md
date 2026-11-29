@@ -19,15 +19,18 @@ databricks auth login --profile pc
 
 Open http://localhost:8501. The launcher reads `app.yaml`, resolves the deployed app's resource bindings, and uses your Databricks login for database access. Provider secrets remain in process memory. Localhost uses the shared research database and configured jobs: submitted investigations, edits, and issue reports are real. It binds only to the loopback interface and disables hosted proxy identity checks locally.
 
+On WSL, keep the Python environment on the Linux filesystem, outside `/mnt/c` and OneDrive. Python imports and Streamlit's first-render source inspection perform thousands of filesystem checks; a Windows-mounted environment can add tens of seconds before the form appears. For example, create `~/.venvs/homicide-research`, install `requirements.txt` there, and use that environment's Python to run the launcher. The source checkout can remain here.
+
 For an isolated local Postgres workflow, see `scripts/local_workflow.py`; that launcher requires a disposable Postgres database on port 55439.
 
 ## Deploy from main
 
-Use a clean, verified `main` checkout. Check for newer workspace edits before synchronizing; recover any outstanding changes into Git first.
+Use a clean, verified `main` checkout. Check for newer workspace edits before synchronizing; recover any outstanding changes into Git first. For a coordinated app/worker release, upload to a new versioned workspace directory and verify its file hashes before activation. Point both the research job's `spark_python_task.python_file` and its environment's requirements dependency at that directory, then deploy the app snapshot from the same directory. Keep the previous job settings for rollback if the app deployment fails; do not overwrite source files underneath running workers.
 
 ```sh
-databricks sync . /Workspace/Users/wcia013twe@gmail.com/homicide-research-ui --profile pc
-databricks apps deploy homocide-ai-research --source-code-path /Workspace/Users/wcia013twe@gmail.com/homicide-research-ui --mode SNAPSHOT --profile pc
+databricks sync . /Workspace/Users/wcia013twe@gmail.com/homicide-research-releases/RELEASE --profile pc
+# Update the research worker job's entry point and requirements path to RELEASE.
+databricks apps deploy homocide-ai-research --source-code-path /Workspace/Users/wcia013twe@gmail.com/homicide-research-releases/RELEASE --mode SNAPSHOT --profile pc
 ```
 
 Database migrations and app-role grants are applied explicitly through `hosting/setup_database.py` with the existing worker configuration. The database and case history are separate from the app filesystem. Researcher snapshot upload/download controls have been removed.

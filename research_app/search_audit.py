@@ -168,7 +168,7 @@ class SearchAuditStore:
                 search_result_id, run_id, result_rank, provider, provider_result_id,
                 url, title, published_date_raw, author, snippet, highlights_json,
                 raw_result_json, disposition, retrieved_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES
         """
         result_values = [
             [
@@ -194,7 +194,9 @@ class SearchAuditStore:
             try:
                 cursor.execute(run_sql, run_values)
                 if result_values:
-                    cursor.executemany(result_sql, result_values)
+                    # The warehouse connector's executemany sends one request per row.
+                    rows = ', '.join('(' + ', '.join('?' for _ in row) + ')' for row in result_values)
+                    cursor.execute(result_sql + rows, [value for row in result_values for value in row])
             finally:
                 cursor.close()
 
