@@ -40,6 +40,14 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(first["profile"]["age"]["value"], "47")
         self.assertEqual(result["gaps"], [{"field": "age", "reason": "conflicting"}])
 
+    def test_reconsidering_a_claim_does_not_duplicate_evidence(self):
+        first = update_profile({}, [self.claim], self.sources, {'age': answer()}, ('age',))
+        second = update_profile(first['profile'], [self.claim], self.sources,
+            {'age': {**answer(), 'confidence': .95}}, ('age',))
+        self.assertEqual(len(second['profile']['age']['claims']), 1)
+        with self.assertRaisesRegex(ValueError, 'different evidence'):
+            update_profile(first['profile'], [{**self.claim, 'value': '48'}], self.sources, {'age': answer()}, ('age',))
+
     def test_unsupported_claim_leaves_existing_data_unchanged(self):
         result = update_profile({}, [self.claim], self.sources, {"age": answer("leave_empty")}, ("age",))
         self.assertEqual(result["profile"], {})

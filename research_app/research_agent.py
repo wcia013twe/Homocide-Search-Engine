@@ -42,6 +42,8 @@ class ResearchState(TypedDict, total=False):
     round_queries: list[str]
     query_plan: dict
     automatic_coded_fields: dict
+    extracted_claims: list[dict]
+    extracted_source_versions: dict
 
 
 def build_research_graph(
@@ -215,11 +217,21 @@ def build_research_graph(
         seed = state.get("seed_query", state["query"])
         if report_stage is not None:
             report_stage('extracting_claims')
-        claims = [attributed_claim(c, sources) for c in extract_claims(seed, sources)] if sources else []
+        from research_app.evidence_registry import identity
+        versions = {key: identity(source.get('text'), source.get('evidence_kind')) for key, source in sources.items()}
+        changed = {key: source for key, source in sources.items()
+                   if versions[key] != state.get('extracted_source_versions', {}).get(key)}
+        claims = [c for c in state.get('extracted_claims', []) if c['source_id'] in sources and c['source_id'] not in changed]
+        if changed:
+            contextual = getattr(type(extract_claims), 'extract_new', None)
+            extracted = (contextual(extract_claims, seed, changed, state.get('profile', {}))
+                         if contextual else extract_claims(seed, changed))
+            claims.extend(attributed_claim(c, changed) for c in extracted)
         if report_stage is not None:
             report_stage('validating_claims')
-        decision = decide_claims(seed, claims, sources, state.get("profile", {}))
-        updated = update_profile(state.get("profile", {}), claims, sources, decision["answers"], required_fields)
+        # New context can change attribution, so reconsider cached candidates when evidence grows.
+        decision = decide_claims(seed, claims, sources, state.get("profile", {})) if changed else {'answers': {}}
+        updated = update_profile(state.get("profile", {}), claims if changed else [], sources, decision["answers"], required_fields)
         from research_app.collection_planning import plan_collection
         plan = plan_collection(seed, sources, previous_sources, updated["gaps"],
                                state["search_history"], state.get("triage", {}).get("next_queries", []),
@@ -228,8 +240,12 @@ def build_research_graph(
         event = {"search_run_id": state.get("search_run_id"), "claims": claims, "sources": sources, **decision}
         if record_profile is not None:
             event["artifact_path"] = record_profile(state["search_run_id"], {**event, **updated})
-        return {**updated, **plan, "sources": sources, "previous_sources": previous_sources, "triage": triage_output,
-                "field_decisions": state.get("field_decisions", []) + [event],
+            event = {key: value for key, value in event.items() if key not in ('sources', 'request', 'response', 'claims')}
+        history = [{key: value for key, value in old.items() if key not in ('sources', 'request', 'response')}
+                   if old.get('artifact_path') else old for old in state.get('field_decisions', [])]
+        return {**updated, **plan, "sources": sources, "previous_sources": {}, "triage": triage_output,
+                "extracted_claims": claims, "extracted_source_versions": versions,
+                "field_decisions": history + ([event] if changed else []),
                 "status": "awaiting_review",
                 "stop_reason": "Review collected evidence and decide whether to continue collection."}
 

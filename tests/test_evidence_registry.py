@@ -148,6 +148,49 @@ class EvidenceRegistryDatabaseTests(unittest.TestCase):
             self.assertEqual(conn.execute('SELECT count(*) AS n FROM evidence_claims').fetchone()['n'], 2)
             self.assertEqual(conn.execute('SELECT count(*) AS n FROM evidence_documents').fetchone()['n'], 1)
 
+    def test_unrelated_document_batches_can_sync_concurrently(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        barrier = Barrier(2, timeout=20)
+        def sync(source):
+            barrier.wait()
+            return source['document_key']
+        self.documents.persist.side_effect = sync
+        first = self.state(self.directory.name)
+        second = deepcopy(first)
+        source = next(iter(second['sources'].values()))
+        source['url'] = source['final_url'] = 'https://example.com/unrelated'
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(self.persist, state, name) for state, name in
+                       ((first, 'first'), (second, 'second'))]
+            for future in futures:
+                future.result(timeout=30)
+        self.assertEqual(self.documents.persist.call_count, 2)
+
+    def test_shared_document_sync_remains_exclusive(self):
+        from concurrent.futures import ThreadPoolExecutor
+        state = self.state(self.directory.name)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(self.persist, state, name) for name in ('first', 'second')]
+            for future in futures:
+                future.result(timeout=30)
+        self.documents.persist.assert_called_once()
+
+    def test_rejected_cached_candidates_remain_registered_without_full_history(self):
+        from research_app.evidence_registry import annotate_state
+        from research_app.investigation_tasks import connection
+        state = self.state(self.directory.name)
+        state['extracted_claims'] = state['profile'].pop('victim_1.age')['claims']
+        state['extracted_claims'][0]['field'] = 'age'
+        state['field_decisions'] = [{'artifact_path': 'audit.json', 'answers': {'claim-1': {'choice': 'leave_empty'}}}]
+        self.persist(state)
+        with connection() as conn:
+            self.assertEqual(conn.execute('SELECT count(*) AS n FROM evidence_claims').fetchone()['n'], 1)
+            self.assertIsNone(conn.execute('SELECT field_key FROM evidence_field_assignments').fetchone()['field_key'])
+        annotated = annotate_state('run', state)
+        self.assertTrue(annotated['extracted_claims'][0]['registry_claim_id'])
+        self.assertIsNone(annotated['extracted_claims'][0]['assigned_field'])
+
     def test_reassignment_preserves_original_and_rejects_stale_revision(self):
         from research_app.evidence_registry import reassign_claim, annotate_state
         from research_app.repository import ConflictError

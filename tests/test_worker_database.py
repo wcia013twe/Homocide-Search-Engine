@@ -52,6 +52,17 @@ class WorkerDatabaseTests(TestCase):
         self.assertEqual(saved['revision'], 1)
         self.assertEqual(saved['status'], 'awaiting_review')
 
+    def test_publication_is_claimed_before_waiting_research(self):
+        tasks.enqueue_publication('test-case', 1, 'alice')
+        with tasks.connection() as conn:
+            publication = claim(conn)
+            self.assertEqual(publication['kind'], 'publish')
+            finish(conn, publication, 'published')
+            release(conn, publication)
+            research = claim(conn)
+            self.assertEqual(research['kind'], 'start')
+            release(conn, research)
+
     def test_stale_and_simultaneous_reviews_cannot_enqueue_twice(self):
         with tasks.connection() as conn:
             first = claim(conn)

@@ -58,7 +58,11 @@ def update_profile(profile, claims, sources, answers, required_fields):
                     "value": claim["value"], "source_id": claim["source_id"], "url": source["url"],
                     "passage": claim["passage"], "evidence_kind": source.get("evidence_kind", "source_text"),
                     "decision": deepcopy(answer), "rubric_version": FILL_RUBRIC_VERSION}
-        if evidence not in field["claims"]:
+        previous = next((item for item in field['claims'] if item['claim_id'] == evidence['claim_id']), None)
+        if previous and any(previous.get(key) != evidence.get(key) for key in
+                            ('source_id', 'subject_id', 'value', 'passage', 'locator', 'content_sha256')):
+            raise ValueError('A claim ID cannot identify different evidence.')
+        if previous is None:
             field["claims"].append(evidence)
         from research_app.coding_review import _value_key, normalized_value
         distinct = {_value_key(normalized_value(item['value'])) for item in field['claims']}
@@ -105,6 +109,9 @@ class DatabricksClaimExtractor:
             raise ValueError("Extraction requires an endpoint and allowed fields.")
 
     def __call__(self, seed, sources):
+        return self.extract_new(seed, sources, {})
+
+    def extract_new(self, seed, sources, profile):
         from databricks.sdk import WorkspaceClient
         schema = {"type": "object", "additionalProperties": False, "required": ["claims"], "properties": {
             "claims": {"type": "array", "items": {"type": "object", "additionalProperties": False,
@@ -118,7 +125,9 @@ class DatabricksClaimExtractor:
             "Do not infer identity from name alone, cause from dispatch, or incident date from publication. "
             "Omit missing or ambiguous facts. Keep competing claims separately. Do not require primary sources.")
         request = {"messages": [{"role": "system", "content": self.instructions or default_instructions},
-            {"role": "user", "content": json.dumps({"seed": seed, "sources": sources})}],
+            {"role": "user", "content": json.dumps({"seed": seed, "sources": sources,
+                "existing_subjects": {field: value.get('value') for field, value in profile.items()},
+                "subject_instruction": "Reuse existing subject IDs only for the same identified person; do not merge different people."})}],
             "max_tokens": 16000, "stream": False, "response_format": {"type": "json_schema", "json_schema": {
                 "name": "incident_claims", "schema": schema}}}
         from urllib.parse import quote

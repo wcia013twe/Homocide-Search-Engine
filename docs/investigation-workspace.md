@@ -2,9 +2,13 @@
 
 ## Execution time and research budget
 
-Automatic research uses three **rounds**, not three individual searches. The initial search can be followed by up to three queries in each later round, for at most seven searches. Each search collects sources, extracts and validates claims against the accumulated collection, and saves a checkpoint. Model and source latency therefore remains part of a full investigation even when the page is responsive.
+Automatic research uses three **rounds**, not three individual searches. The initial search can be followed by up to three queries in each later round, for at most seven searches. Each search collects sources and saves a checkpoint. Extraction runs only for new or changed source content, with existing subject identities supplied as context. When evidence changes, validation reconsiders all cached candidates against the accumulated collection; unchanged evidence skips both model passes. Older checkpoints without an extraction cache populate it on their next collection step. Model and source latency therefore remains part of a full investigation even when the page is responsive.
 
 Search audit results are inserted as one parameterized batch: the Databricks connector implements `executemany` as separate sequential requests. The worker registers evidence only when sources, profile, or decision history changes, plus a final registration before projecting the completed case. Planning/status-only checkpoints still update progress without rewriting identical evidence. Evidence/document identity locking, checkpoint persistence, and final publication validation remain in place.
+
+Evidence registration reads existing identities in batches and pipelines writes in one transaction. Ordered locks cover the investigation and overlapping document URLs, so unrelated documents can register concurrently while shared documents remain serialized. Deploy this locking change after older worker executions have drained. Full model exchanges remain in immutable profile audit artifacts; checkpoints retain their references, decisions, and a single current extraction cache. Reconsidering the same claim does not append duplicate profile evidence.
+
+Workers claim queued publication commands before queued research commands. Running investigations are not interrupted, and the existing concurrency limit remains in force; publication can still wait when every worker is busy. Faster investigation stages release those slots sooner without increasing provider or database load through a higher concurrency setting.
 
 Local WSL startup should use a Linux-native virtual environment; Python/Streamlit source inspection on a Windows-mounted environment adds substantial filesystem overhead. Read-pool acquisition allows 30 seconds for cold credential/connection establishment. Warm page time and research duration should be measured separately.
 

@@ -52,6 +52,10 @@ class CollectionWorkflowTests(unittest.TestCase):
                 'query': query + ' updates', 'target_gap': 'case_collection',
                 'reason': 'Seek later reporting', 'based_on_ranks': [1]}]}
         with tempfile.TemporaryDirectory() as directory:
+            options['collect_sources'] = partial(collect_sources, volume_path=directory,
+                fetch=Mock(return_value={'text': 'Age 47.', 'final_url': 'https://example.invalid/report'}))
+            options['extract_claims'] = Mock(side_effect=options['extract_claims'])
+            options['decide_claims'] = Mock(side_effect=options['decide_claims'])
             with open_session(directory, assess, search, **options) as session:
                 state = session.start('automatic', 'researcher', 'seed', automatic_searches=True)
                 self.assertEqual(state['search_round'], 3)
@@ -62,6 +66,45 @@ class CollectionWorkflowTests(unittest.TestCase):
                 self.assertEqual(session.inspect('automatic', 'researcher').values['sources'], state['sources'])
                 self.assertFalse(session.inspect('automatic', 'researcher').next)
             self.assertEqual(search.call_count, completed_searches)
+            options['extract_claims'].assert_called_once()
+            options['decide_claims'].assert_called_once()
+            self.assertEqual(len(state['extracted_claims']), 1)
+            self.assertEqual(len(state['field_decisions']), 1)
+            self.assertNotIn('sources', state['field_decisions'][0])
+            self.assertNotIn('claims', state['field_decisions'][0])
+            self.assertTrue(state['field_decisions'][0]['artifact_path'])
+            self.assertEqual(state['previous_sources'], {})
+
+    def test_incremental_extraction_rechecks_candidates_with_new_context_after_resume(self):
+        from copy import deepcopy
+        search, triage, _ = self.services()
+        triage.return_value['next_queries'] = [{'query': 'follow up', 'target_gap': 'age',
+            'reason': 'More evidence', 'based_on_ranks': [1]}]
+        seen = []
+        def extract(seed, sources):
+            seen.append(set(sources))
+            return [dict(claim_id=key, subject_id='victim_1', field='age', value=source['text'][4:6],
+                source_id=key, passage=source['text']) for key, source in sources.items()]
+        def collect(results, assessments, run_id, existing_sources):
+            from research_app.evidence import source_record
+            sources = deepcopy(existing_sources)
+            key = 'first' if not sources else 'second'
+            sources[key] = source_record(key, url='https://example.invalid/' + key,
+                text='Age 47.' if key == 'first' else 'Age 48.')
+            return sources
+        decide = Mock(side_effect=lambda seed, claims, sources, profile:
+            {'answers': {c['claim_id']: answer() for c in claims}, 'request': {'large': 'exchange'}, 'response': {}})
+        options = dict(collect_sources=collect, extract_claims=extract, decide_claims=decide, required_fields=('age',))
+        with tempfile.TemporaryDirectory() as directory:
+            with open_session(directory, triage, search, max_searches=2, **options) as session:
+                first = session.start('incremental', 'alice', 'seed')
+            with open_session(directory, triage, search, max_searches=2, **options) as session:
+                final = session.resume('incremental', 'alice', dict(action='search', query_index=0,
+                    search_run_id=first['search_run_id'], reason='Check follow-up'))
+        self.assertEqual(seen, [{'first'}, {'second'}])
+        self.assertEqual({c['claim_id'] for c in decide.call_args.args[1]}, {'first', 'second'})
+        self.assertTrue(final['profile']['victim_1.age']['conflicting'])
+        self.assertNotIn('request', final['field_decisions'][-1])
 
     def test_restart_preserves_full_sources_and_search_decisions(self):
         search, triage, options = self.services()

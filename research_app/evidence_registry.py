@@ -33,6 +33,7 @@ def _claims(state):
                   for claim in value.get('claims', [])]
     candidates.extend((None, claim) for decision in state.get('field_decisions', [])
                       for claim in decision.get('claims', []))
+    candidates.extend((None, claim) for claim in state.get('extracted_claims', []))
     for field, claim in candidates:
         statement = {key: claim.get(key) for key in
                      ('source_id', 'subject_id', 'value', 'passage', 'locator', 'content_sha256')}
@@ -126,11 +127,28 @@ def persist_state(investigation_id, state, *, actor=None, document_store=None):
         raise ValueError('Authenticated researcher attribution is required.')
     documents = document_store or DatabricksDocuments()
     with connection() as conn, conn.transaction():
-        # Serialize document matching across investigations; Delta has no unique URL constraint.
-        conn.execute("SELECT pg_advisory_xact_lock(hashtext('evidence-document-sync'))")
+        # Lock only overlapping identities; unrelated investigations can persist together.
+        locks = {'evidence-investigation:' + investigation_id}
+        locks.update('evidence-document:' + url for source in result['sources'].values()
+                     for url in (source['canonical_url'], canonical_url(source['url'])))
+        with conn.pipeline():
+            for key in sorted(locks):
+                conn.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))', [key])
+        with conn.pipeline():
+            document_rows = conn.execute('SELECT id,document_id FROM evidence_documents WHERE id=ANY(%s)',
+                                         [[s['document_key'] for s in result['sources'].values()]])
+            alias_rows = conn.execute('SELECT source_id,version_id FROM evidence_source_aliases WHERE investigation_id=%s', [investigation_id])
+            claim_rows = conn.execute('SELECT * FROM evidence_claims WHERE investigation_id=%s', [investigation_id])
+            assignment_rows = conn.execute('''SELECT DISTINCT ON (a.claim_key) a.claim_key,a.assignment_id
+                FROM evidence_field_assignments a JOIN evidence_claims c ON c.id=a.claim_key
+                WHERE c.investigation_id=%s ORDER BY a.claim_key,a.sequence_id DESC''', [investigation_id])
+        known_documents = {row['id']: row['document_id'] for row in document_rows.fetchall()}
+        aliases = {row['source_id']: row['version_id'] for row in alias_rows.fetchall()}
+        known_claims = {row['id']: row for row in claim_rows.fetchall()}
+        assignments = {row['claim_key']: row['assignment_id'] for row in assignment_rows.fetchall()}
         for source in result['sources'].values():
-            existing = conn.execute('SELECT document_id FROM evidence_documents WHERE id=%s', [source['document_key']]).fetchone()
-            source['document_id'] = existing['document_id'] if existing and existing['document_id'] else documents.persist(source)
+            source['document_id'] = known_documents.get(source['document_key']) or documents.persist(source)
+            known_documents[source['document_key']] = source['document_id']
             links = source.setdefault('search_results', [])
             if source.get('search_run_id') and source.get('result_rank') is not None:
                 original = dict(search_run_id=source['search_run_id'], result_rank=source['result_rank'],
@@ -140,45 +158,44 @@ def persist_state(investigation_id, state, *, actor=None, document_store=None):
             for link in links:
                 if not link.get('search_result_id'):
                     link['search_result_id'] = documents.resolve_result(link['search_run_id'], link['result_rank'])
-        for source_id, source in result['sources'].items():
-            conn.execute('''INSERT INTO evidence_documents(id,canonical_url,document_id,title)
-                VALUES (%s,%s,%s,%s) ON CONFLICT (id) DO NOTHING''',
-                         [source['document_key'], source['canonical_url'], source['document_id'], source.get('title')])
-            conn.execute('''INSERT INTO evidence_document_versions(version_id,document_key,content_sha256,evidence_kind,artifact_path,retrieved_at)
-                VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING''',
-                         [source['version_id'], source['document_key'], source['content_sha256'], source['evidence_kind'], source['artifact_path'], source.get('retrieved_at')])
-            previous = conn.execute('SELECT version_id FROM evidence_source_aliases WHERE investigation_id=%s AND source_id=%s',
-                                    [investigation_id, source_id]).fetchone()
-            if previous and previous['version_id'] != source['version_id']:
-                raise ValueError('A source alias cannot change its evidence version.')
-            conn.execute('INSERT INTO evidence_source_aliases VALUES (%s,%s,%s) ON CONFLICT DO NOTHING',
-                         [investigation_id, source_id, source['version_id']])
-            for link in source['search_results']:
-                conn.execute('''INSERT INTO evidence_search_links(version_id,search_run_id,result_rank,search_result_id)
-                    VALUES (%s,%s,%s,%s) ON CONFLICT (version_id,search_run_id,result_rank) DO UPDATE
-                    SET search_result_id=COALESCE(evidence_search_links.search_result_id,EXCLUDED.search_result_id)''',
-                             [source['version_id'], link['search_run_id'], link['result_rank'], link['search_result_id']])
-        for field, claim in _claims(result):
-            source, locator = result['sources'][claim['source_id']], claim['locator']
-            conn.execute('INSERT INTO evidence_passages VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING',
-                         [claim['passage_id'], source['version_id'], claim['passage'], locator['start'], locator['end'], locator.get('page')])
-            previous = conn.execute('SELECT * FROM evidence_claims WHERE id=%s', [claim['registry_claim_id']]).fetchone()
-            if previous and (previous['passage_id'] != claim['passage_id'] or previous['reported_value'] != claim['value']
-                             or previous['subject_id'] != claim.get('subject_id', 'incident')):
-                raise ValueError('A claim ID cannot be reused for a different source statement.')
-            conn.execute('''INSERT INTO evidence_claims(id,investigation_id,claim_id,subject_id,original_field,reported_value,passage_id)
-                VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING''',
-                         [claim['registry_claim_id'], investigation_id, claim['claim_id'], claim.get('subject_id', 'incident'),
-                          claim['original_field'], Jsonb(claim['value']), claim['passage_id']])
-            assignment = conn.execute('SELECT * FROM evidence_field_assignments WHERE claim_key=%s ORDER BY sequence_id DESC LIMIT 1',
-                                      [claim['registry_claim_id']]).fetchone()
-            if not assignment:
-                assignment_id = identity(claim['registry_claim_id'], 'initial', field)
-                conn.execute('INSERT INTO evidence_field_assignments(assignment_id,claim_key,field_key,rationale,actor) VALUES (%s,%s,%s,%s,%s)',
-                             [assignment_id, claim['registry_claim_id'], field, 'Agent proposed field assignment', actor])
-            else:
-                assignment_id = assignment['assignment_id']
-            claim['assignment_id'] = assignment_id
+        with conn.pipeline():
+            for source_id, source in result['sources'].items():
+                conn.execute('''INSERT INTO evidence_documents(id,canonical_url,document_id,title)
+                    VALUES (%s,%s,%s,%s) ON CONFLICT (id) DO NOTHING''',
+                             [source['document_key'], source['canonical_url'], source['document_id'], source.get('title')])
+                conn.execute('''INSERT INTO evidence_document_versions(version_id,document_key,content_sha256,evidence_kind,artifact_path,retrieved_at)
+                    VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING''',
+                             [source['version_id'], source['document_key'], source['content_sha256'], source['evidence_kind'], source['artifact_path'], source.get('retrieved_at')])
+                previous = aliases.get(source_id)
+                if previous and previous != source['version_id']:
+                    raise ValueError('A source alias cannot change its evidence version.')
+                conn.execute('INSERT INTO evidence_source_aliases VALUES (%s,%s,%s) ON CONFLICT DO NOTHING',
+                             [investigation_id, source_id, source['version_id']])
+                for link in source['search_results']:
+                    conn.execute('''INSERT INTO evidence_search_links(version_id,search_run_id,result_rank,search_result_id)
+                        VALUES (%s,%s,%s,%s) ON CONFLICT (version_id,search_run_id,result_rank) DO UPDATE
+                        SET search_result_id=COALESCE(evidence_search_links.search_result_id,EXCLUDED.search_result_id)''',
+                                 [source['version_id'], link['search_run_id'], link['result_rank'], link['search_result_id']])
+            for field, claim in _claims(result):
+                source, locator = result['sources'][claim['source_id']], claim['locator']
+                conn.execute('INSERT INTO evidence_passages VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING',
+                             [claim['passage_id'], source['version_id'], claim['passage'], locator['start'], locator['end'], locator.get('page')])
+                previous = known_claims.get(claim['registry_claim_id'])
+                if previous and (previous['passage_id'] != claim['passage_id'] or previous['reported_value'] != claim['value']
+                                 or previous['subject_id'] != claim.get('subject_id', 'incident')):
+                    raise ValueError('A claim ID cannot be reused for a different source statement.')
+                conn.execute('''INSERT INTO evidence_claims(id,investigation_id,claim_id,subject_id,original_field,reported_value,passage_id)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING''',
+                             [claim['registry_claim_id'], investigation_id, claim['claim_id'], claim.get('subject_id', 'incident'),
+                              claim['original_field'], Jsonb(claim['value']), claim['passage_id']])
+                assignment = assignments.get(claim['registry_claim_id'])
+                if not assignment:
+                    assignment_id = identity(claim['registry_claim_id'], 'initial', field)
+                    conn.execute('INSERT INTO evidence_field_assignments(assignment_id,claim_key,field_key,rationale,actor) VALUES (%s,%s,%s,%s,%s)',
+                                 [assignment_id, claim['registry_claim_id'], field, 'Agent proposed field assignment', actor])
+                else:
+                    assignment_id = assignment
+                claim['assignment_id'] = assignment_id
     return result
 
 

@@ -31,7 +31,7 @@ def recover_interrupted(conn):
 
 def claim(conn):
     with conn.transaction():
-        command = conn.execute("SELECT * FROM investigation_commands WHERE status='queued' ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1").fetchone()
+        command = conn.execute("SELECT * FROM investigation_commands WHERE status='queued' ORDER BY (kind='publish') DESC, created_at FOR UPDATE SKIP LOCKED LIMIT 1").fetchone()
         if command:
             if not conn.execute('SELECT pg_try_advisory_lock(hashtextextended(%s, 0)) AS locked', [command_lock(command)]).fetchone()['locked']:
                 return None
