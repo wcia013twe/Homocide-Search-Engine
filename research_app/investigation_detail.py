@@ -77,7 +77,7 @@ def render_live(task, case_id=None):
     st.caption('Routine research allowance: 10 minutes, up to 7 searches and 24 model calls. '
                'Model cost is unknown unless endpoint prices are configured.')
     if state.get('extraction_issues'):
-        st.caption(f"{len(state['extraction_issues'])} candidate quotations could not be verified after correction and were excluded.")
+        st.caption(f"{len(state['extraction_issues'])} candidate evidence references could not be verified after correction and were excluded.")
     if state.get('stop_reason') and task['status'] not in ('running', 'queued'):
         st.write(state['stop_reason'])
     st.subheader('Findings so far')

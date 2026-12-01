@@ -17,8 +17,8 @@ A single name, street, event date, case number, agency, or other identifying det
 is sufficient. No fixed combination or confirmed homicide classification is required.
 Keep leads of uncertain relevance; omit clear mismatches and aggregate statistics.
 Do not treat publication dates as incident dates. Do not assign unestablished roles.
-Return claims with unique claim_id, allowed field, value, source_id, and an exact
-supporting passage from that source. The value must appear verbatim in the passage.
+Return claims with subject_id, allowed field, value, and the supporting
+passage_id. The value must appear verbatim in the selected passage.
 Do not combine unrelated incidents or infer missing details. Omit results with no
 useful identifying detail. These are provisional search leads, not verified facts."""
 

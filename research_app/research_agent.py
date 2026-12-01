@@ -320,8 +320,8 @@ def build_research_graph(
         event = {"search_run_id": state.get("search_run_id"), "claims": claims, "sources": sources, **decision}
         if record_profile is not None and candidates:
             event["artifact_path"] = record_profile(state["search_run_id"], {**event, **updated})
-            event = {key: value for key, value in event.items() if key not in ('sources', 'request', 'response', 'claims')}
-        history = [{key: value for key, value in old.items() if key not in ('sources', 'request', 'response')}
+            event = {key: value for key, value in event.items() if key not in ('sources', 'request', 'response', 'claims', 'attempts')}
+        history = [{key: value for key, value in old.items() if key not in ('sources', 'request', 'response', 'claims', 'attempts')}
                    if old.get('artifact_path') else old for old in state.get('field_decisions', [])]
         return {**updated, **plan, "sources": sources, "previous_sources": {}, "triage": triage_output,
                 'no_gain_searches': no_gain,

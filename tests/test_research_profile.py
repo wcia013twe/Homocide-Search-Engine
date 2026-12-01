@@ -84,7 +84,8 @@ class ProfileTests(unittest.TestCase):
         cases = [('On March 4, 2025, officers responded and found Jane dead.', 'Date Of Incident', 'incident'),
                  ('On March 4, 2025, officers responded and found Jane dead.', 'Date Of Death', 'death'),
                  ('Jane was attacked on March 4, 2025 and died on March 5, 2025.', 'Date Of Death', 'death'),
-                 ('Jane died. On March 4, 2025, officers responded.', 'Date Of Death', 'death')]
+                 ('Jane died. On March 4, 2025, officers responded.', 'Date Of Death', 'death'),
+                 ('UPDATE 3/4/2025: Investigators concluded that Jane was killed.', 'Date Of Death', 'death')]
         for passage, field, relation in cases:
             claim = dict(claim_id='date', field=field, value='2025-03-04', source_id='s', passage=passage)
             result = update_profile({}, [claim], {'s': {'url': 'https://example.com', 'text': passage}},
@@ -194,56 +195,79 @@ class ChatFieldDecisionTests(unittest.TestCase):
 
 class ClaimExtractionTests(unittest.TestCase):
     @patch('research_app.model_request.requests.post')
-    def test_repairs_bad_quote_and_keeps_previously_valid_claims(self, post):
+    def test_repairs_bad_reference_and_keeps_previously_valid_claims(self, post):
         from research_app.research_profile import DatabricksClaimExtractor
-        age = dict(claim_id='age', subject_id='victim_1', field='age', value='47', source_id='s', passage='She was 47.')
-        nature = dict(claim_id='nature', subject_id='incident', field='nature', value='murder-suicide', source_id='s', passage='Police confirmed a murder-suicide.')
+        age = dict(subject_id='victim_1', field='age', value='47', source_id='s', passage_id='p0')
+        nature = dict(subject_id='incident', field='nature', value='murder-suicide', source_id='s', passage_id='missing')
         def response(claims):
             return {'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps({'claims': claims})}}]}
-        post.return_value.json.side_effect = [response([age, nature]), response([{**nature, 'passage': 'It was a murder-suicide.'}])]
+        post.return_value.json.side_effect = [response([age, nature]), response([{**nature, 'passage_id': 'p0'}])]
         client = Mock()
         client.config.host = 'https://workspace.example'
         with patch('databricks.sdk.WorkspaceClient', return_value=client):
             result = DatabricksClaimExtractor('endpoint', ['age', 'nature'])('seed',
-                {'s': {'text': 'She was 47. It was a murder-suicide.', 'url': 'https://example.com'}})
+                {'s': {'text': 'She was 47.\nIt was a murder-suicide.', 'url': 'https://example.com'}})
         self.assertEqual({claim['field'] for claim in result}, {'age', 'nature'})
         self.assertEqual(post.call_count, 2)
 
     @patch('research_app.model_request.requests.post')
-    def test_unique_whitespace_match_restores_the_original_source_span(self, post):
+    def test_repeated_passage_preserves_selected_original_offsets(self, post):
         from research_app.research_profile import DatabricksClaimExtractor
-        claim = dict(claim_id='a', subject_id='victim_1', field='age', value='47', source_id='s', passage='She was 47.')
+        claim = dict(subject_id='victim_1', field='age', value='47', source_id='s', passage_id='p1')
         post.return_value.json.return_value = {'choices': [{'finish_reason': 'stop',
-            'message': {'content': json.dumps({'claims': [claim]})}}]}
+            'message': {'content': json.dumps({'claims': [claim, {**claim, 'passage_id': 'p0'}]})}}]}
         client = Mock()
         client.config.host = 'https://workspace.example'
-        with patch('databricks.sdk.WorkspaceClient', return_value=client):
+        spans = [{'text': 'She was 47.', 'start': 0, 'end': 11},
+                 {'text': 'She was 47.', 'start': 12, 'end': 23}]
+        with patch('databricks.sdk.WorkspaceClient', return_value=client), \
+                patch('research_app.research_profile.source_passages', return_value=spans):
             result = DatabricksClaimExtractor('endpoint', ['age'])('seed',
-                {'s': {'text': 'She\nwas 47.', 'url': 'https://example.com'}})
-        self.assertEqual(result[0]['passage'], 'She\nwas 47.')
-        self.assertEqual(result[0]['locator']['end'], len('She\nwas 47.'))
+                {'s': {'text': 'She was 47.\nShe was 47.', 'url': 'https://example.com'}})
+        self.assertEqual(result[0]['passage'], 'She was 47.')
+        self.assertEqual(result[0]['locator']['start'], len('She was 47.\n'))
+        self.assertEqual(result[0]['locator']['end'], len('She was 47.\nShe was 47.'))
+        self.assertEqual(len(result), 1)
 
     @patch('research_app.model_request.requests.post')
-    def test_typographic_hyphen_is_restored_without_an_extra_model_call(self, post):
+    def test_unicode_evidence_is_attached_without_model_transcription(self, post):
         from research_app.research_profile import DatabricksClaimExtractor
-        claim = dict(claim_id='nature', subject_id='incident', field='nature', value='murder-suicide',
-                     source_id='s', passage='It was a murder\u2011suicide.')
+        claim = dict(subject_id='incident', field='nature', value='murder-suicide',
+                     source_id='s', passage_id='p0')
         post.return_value.json.return_value = {'choices': [{'finish_reason': 'stop',
             'message': {'content': json.dumps({'claims': [claim]})}}]}
         client = Mock()
         client.config.host = 'https://workspace.example'
         with patch('databricks.sdk.WorkspaceClient', return_value=client):
             result = DatabricksClaimExtractor('endpoint', ['nature'])('seed',
-                {'s': {'text': 'It was a murder-suicide.', 'url': 'https://example.com'}})
-        self.assertEqual(result[0]['passage'], 'It was a murder-suicide.')
+                {'s': {'text': 'It\u00a0was a murder\u2011suicide.', 'url': 'https://example.com'}})
+        self.assertEqual(result[0]['passage'], 'It\u00a0was a murder\u2011suicide.')
         post.assert_called_once()
+        schema = post.call_args.kwargs['json']['response_format']['json_schema']['schema']
+        self.assertNotIn('passage', schema['properties']['claims']['items']['properties'])
+        self.assertNotIn('source_id', schema['properties']['claims']['items']['properties'])
 
     @patch('research_app.model_request.requests.post')
-    def test_unsupported_quotation_is_rejected_without_losing_supported_claims(self, post):
+    def test_global_passage_reference_derives_its_source(self, post):
+        from research_app.research_profile import DatabricksClaimExtractor
+        selected = dict(subject_id='victim_1', field='age', value='47', passage_id='p1')
+        post.return_value.json.return_value = {'choices': [{'finish_reason': 'stop',
+            'message': {'content': json.dumps({'claims': [selected]})}}]}
+        client = Mock()
+        client.config.host = 'https://workspace.example'
+        with patch('databricks.sdk.WorkspaceClient', return_value=client):
+            result = DatabricksClaimExtractor('endpoint', ['age'])('seed', {
+                'first': {'text': 'Unrelated text.', 'url': 'https://example.com/first'},
+                'second': {'text': 'She was 47.', 'url': 'https://example.com/second'}})
+        self.assertEqual(result[0]['source_id'], 'second')
+        self.assertEqual(result[0]['passage'], 'She was 47.')
+
+    @patch('research_app.model_request.requests.post')
+    def test_boolean_reference_is_rejected_without_losing_supported_claims(self, post):
         from research_app.research_profile import DatabricksClaimExtractor
         valid = dict(claim_id='a', subject_id='victim_1', field='age', value='47',
-                     source_id='s', passage='She was 47.')
-        invalid = {**valid, 'claim_id': 'b', 'passage': 'She was forty seven.'}
+                     source_id='s', passage_id='p0')
+        invalid = {**valid, 'claim_id': 'b', 'passage_id': True}
         client = Mock()
         client.config.host = 'https://workspace.example'
         post.return_value.json.return_value = {'choices': [{'finish_reason': 'stop',
@@ -252,5 +276,14 @@ class ClaimExtractionTests(unittest.TestCase):
             result = DatabricksClaimExtractor('configured-model', ['age'])(
                 'seed', {'s': {'text': 'She was 47.', 'url': 'https://example.invalid'}})
         self.assertEqual(len(result), 1)
-        self.assertEqual(result[0]['passage'], valid['passage'])
-        self.assertEqual(result[0]['locator']['end'], len(valid['passage']))
+        self.assertEqual(result[0]['passage'], 'She was 47.')
+        self.assertEqual(result[0]['locator']['end'], len('She was 47.'))
+
+    def test_long_passages_are_bounded_without_changing_original_text(self):
+        from research_app.research_profile import source_passages
+        text = ('word ' * 800) + '\n' + ('x' * 3201)
+        spans = source_passages(text)
+        self.assertTrue(all(len(p['text']) <= 1600 for p in spans))
+        self.assertTrue(all(text[p['start']:p['end']] == p['text'] for p in spans))
+        self.assertEqual(''.join(p['text'] for p in spans), text)
+        self.assertLess(len(source_passages('Menu item\n' * 600)), 10)

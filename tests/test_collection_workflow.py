@@ -94,7 +94,8 @@ class CollectionWorkflowTests(unittest.TestCase):
                 text='Age 47.' if key == 'first' else 'Age 48.', evidence_kind='source_text')
             return sources
         decide = Mock(side_effect=lambda seed, claims, sources, profile:
-            {'answers': {c['claim_id']: answer() for c in claims}, 'request': {'large': 'exchange'}, 'response': {}})
+            {'answers': {c['claim_id']: answer() for c in claims}, 'request': {'large': 'exchange'}, 'response': {},
+             'attempts': [{'request': {'large': 'correction exchange'}, 'response': {}}]})
         options = dict(collect_sources=collect, extract_claims=extract, decide_claims=decide, required_fields=('age',))
         with tempfile.TemporaryDirectory() as directory:
             with open_session(directory, triage, search, max_searches=2, **options) as session:
@@ -106,6 +107,7 @@ class CollectionWorkflowTests(unittest.TestCase):
         self.assertEqual({c['claim_id'] for c in decide.call_args.args[1]}, {'first', 'second'})
         self.assertTrue(final['profile']['victim_1.age']['conflicting'])
         self.assertNotIn('request', final['field_decisions'][-1])
+        self.assertTrue(all('attempts' not in event for event in final['field_decisions']))
 
     def test_restart_preserves_full_sources_and_search_decisions(self):
         search, triage, options = self.services()

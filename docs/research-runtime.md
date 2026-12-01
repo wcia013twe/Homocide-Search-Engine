@@ -40,7 +40,8 @@ the audit. Final coding cannot introduce a new inference that bypasses validatio
   cancellation guarantee.
 - Model transport has one attempt, a ten-second connection timeout and a 90-second
   read timeout. Triage and field validation allow two explicit correction attempts.
-  Extraction allows one quotation-correction attempt while retaining already valid claims.
+  Extraction selects numbered source passages; the app attaches original text and offsets.
+  One invalid-reference correction attempt is allowed while retaining already valid claims.
   These attempts consume the same allowance; there are no hidden SDK model retries.
 - When endpoint prices are configured, each call saves a versioned rate snapshot
   and cost reservation. The default configured-price model allowance is USD 5,

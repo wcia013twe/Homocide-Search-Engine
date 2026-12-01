@@ -74,8 +74,10 @@ class ExploreSearchTests(unittest.TestCase):
     @patch.dict("os.environ", {"HR_RESEARCH_MODEL_ENDPOINT": "fixture-endpoint"})
     def test_reuses_claim_adapter_with_lightweight_instructions(self, client, post):
         client.return_value.config.host = 'https://workspace.example'
+        selected = {key: value for key, value in claim().items() if key not in ('passage', 'claim_id')}
+        selected['passage_id'] = 'p0'
         post.return_value.json.return_value = {"choices": [{"finish_reason": "stop",
-            "message": {"content": json.dumps({"claims": [claim()]})}}]}
+            "message": {"content": json.dumps({"claims": [selected]})}}]}
         leads = extract_leads(response(), lead_extractor())
         self.assertEqual(len(leads), 1)
         request = post.call_args.kwargs["json"]
