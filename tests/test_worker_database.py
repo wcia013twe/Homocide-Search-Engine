@@ -146,6 +146,21 @@ class WorkerDatabaseTests(TestCase):
         with tasks.connection() as conn:
             self.assertEqual(conn.execute('SELECT status FROM investigation_commands WHERE id=%s', [key]).fetchone()['status'], 'succeeded')
 
+    def test_publication_retry_reopens_status_polling_without_resetting_published_receipts(self):
+        with tasks.connection() as conn:
+            case_id = conn.execute("SELECT case_id FROM research_case_investigations WHERE investigation_id='a'").fetchone()['case_id']
+            conn.execute("""INSERT INTO research_case_publications(case_id,revision,approved_by,snapshot,status,error)
+                VALUES (%s,1,'alice','{}','failed','test failure')""", [case_id])
+        key = tasks.enqueue_publication(case_id, 1, 'alice')
+        with tasks.connection() as conn:
+            receipt = conn.execute('SELECT status,error FROM research_case_publications WHERE case_id=%s', [case_id]).fetchone()
+            self.assertEqual(receipt, {'status': 'pending', 'error': None})
+            conn.execute("UPDATE research_case_publications SET status='published' WHERE case_id=%s", [case_id])
+            conn.execute("UPDATE investigation_commands SET status='failed' WHERE id=%s", [key])
+        tasks.enqueue_publication(case_id, 1, 'alice')
+        with tasks.connection() as conn:
+            self.assertEqual(conn.execute('SELECT status FROM research_case_publications WHERE case_id=%s', [case_id]).fetchone()['status'], 'published')
+
     def test_distinct_investigations_run_together_and_live_locks_survive_recovery(self):
         tasks.submit({'id': 'b', 'actor': 'bob', 'query': 'another incident'})
         with tasks.connection() as first, tasks.connection() as second, tasks.connection() as observer:

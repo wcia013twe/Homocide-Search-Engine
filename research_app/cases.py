@@ -168,18 +168,22 @@ def _investigations(case, active):
     content()
 
 
+@st.fragment(run_every='2s')
+def _publication_status(store, case_id, state_key):
+    current = st.session_state[state_key]
+    if current['status'] in ('pending', 'publishing'):
+        current = store.latest_publication(case_id) or current
+        st.session_state[state_key] = current
+    st.caption(f"Approved revision {current['revision']} · Dataset: {current['status']}")
+
+
 def _review(store, case, fields, sources, latest):
     st.subheader('Review case evidence')
     st.caption('Compare findings across investigations. Choose conflicting values before approving this case for Dataset.')
     if latest:
-        latest_seen = latest
-        @st.fragment(run_every='2s' if latest['status'] == 'pending' else None)
-        def publication_status():
-            nonlocal latest_seen
-            if latest_seen['status'] == 'pending':
-                latest_seen = store.latest_publication(case['id']) or latest_seen
-            st.caption(f"Approved revision {latest_seen['revision']} · Dataset: {latest_seen['status']}")
-        publication_status()
+        state_key = f"case_publication_{case['id']}_{latest['revision']}"
+        st.session_state[state_key] = latest
+        _publication_status(store, case['id'], state_key)
     if not sources:
         st.info('No saved sources yet. Review becomes available when an investigation saves evidence.')
         return
@@ -213,7 +217,8 @@ def _review(store, case, fields, sources, latest):
         st.caption('Approval saved. Dataset update ' + latest['status'] + '.')
         if st.button('Retry Dataset update', key='case_retry_' + case['id']):
             _queue_publication(case, latest['revision'], store.actor)
-            st.success('Dataset update queued.')
+            st.session_state['workspace_notice'] = 'Dataset update queued.'
+            st.rerun()
     with st.expander('Review history'):
         for event in case['history']:
             st.write(f"Revision {event['revision']} · {event['action']} · {event['actor']}")

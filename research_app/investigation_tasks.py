@@ -148,11 +148,14 @@ def enqueue(investigation_id, actor, kind, payload=None, expected_revision=None,
 def enqueue_publication(case_id, revision, actor):
     # Approval ownership and case visibility are checked by CaseStore before this call.
     key = f'publish:{case_id}:{revision}'
-    with connection() as conn:
+    with connection() as conn, conn.transaction():
         queued = conn.execute('''INSERT INTO investigation_commands(id,actor,kind,payload) VALUES (%s,%s,'publish',%s)
             ON CONFLICT (id) DO UPDATE SET status='queued',error=NULL
             WHERE investigation_commands.status IN ('failed','interrupted') RETURNING id ''',
                      [key, actor, Jsonb({'case_id': case_id, 'revision': revision})]).fetchone()
+        if queued:
+            conn.execute("""UPDATE research_case_publications SET status='pending',error=NULL
+                WHERE case_id=%s AND revision=%s AND status IN ('failed','publishing')""", [case_id, revision])
     if queued:
         dispatch()
     return key
