@@ -185,13 +185,13 @@ def list_case_tasks(case_id):
                 coalesce(t.query,i.snapshot->>'query','Saved investigation') AS query,
                 coalesce(t.status,'saved') AS status, coalesce(t.created_at,i.linked_at) AS created_at
             FROM research_case_investigations i LEFT JOIN timed t ON t.id=i.investigation_id
-            WHERE i.case_id=%s ORDER BY coalesce(t.created_at,i.linked_at) DESC, i.investigation_id DESC''', [case_id]).fetchall()
+            WHERE i.case_id=%s AND i.archived_at IS NULL ORDER BY coalesce(t.created_at,i.linked_at) DESC, i.investigation_id DESC''', [case_id]).fetchall()
 
 
 def get_case_task(investigation_id, case_id):
     with read_connection() as conn:
         task = conn.execute(TASK_TIMING + ''' JOIN research_case_investigations i ON i.investigation_id=t.id
-            WHERE t.id=%s AND i.case_id=%s''', [investigation_id, case_id]).fetchone()
+            WHERE t.id=%s AND i.case_id=%s AND i.archived_at IS NULL''', [investigation_id, case_id]).fetchone()
     if not task:
         raise ValueError('Investigation not found in this case.')
     return task

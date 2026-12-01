@@ -61,6 +61,7 @@ def setup():
     with connection() as conn, conn.transaction():
         conn.execute(Path(__file__).resolve().parents[1].joinpath('sql/postgres/001_collaboration.sql').read_text())
         conn.execute(Path(__file__).resolve().parents[1].joinpath('sql/postgres/004_publication_attempts.sql').read_text())
+        conn.execute(Path(__file__).resolve().parents[1].joinpath('sql/postgres/008_archive_investigations.sql').read_text())
 
 
 class CaseStore:
@@ -72,10 +73,12 @@ class CaseStore:
     def list_cases(self, mine=False):
         with read_connection() as conn:
             return conn.execute('''SELECT c.*, (SELECT count(*) FROM research_case_investigations i
-                WHERE i.case_id=c.id) AS investigations,
+                WHERE i.case_id=c.id AND i.archived_at IS NULL) AS investigations,
                 (SELECT max(revision) FROM research_case_publications p WHERE p.case_id=c.id) AS approved_revision
-                FROM research_cases c WHERE NOT %s OR c.created_by=%s OR EXISTS
-                (SELECT 1 FROM research_case_investigations i WHERE i.case_id=c.id AND i.owner=%s)
+                FROM research_cases c WHERE (NOT %s OR c.created_by=%s OR EXISTS
+                (SELECT 1 FROM research_case_investigations i WHERE i.case_id=c.id AND i.owner=%s AND i.archived_at IS NULL))
+                AND (NOT EXISTS (SELECT 1 FROM research_case_investigations i WHERE i.case_id=c.id)
+                     OR EXISTS (SELECT 1 FROM research_case_investigations i WHERE i.case_id=c.id AND i.archived_at IS NULL))
                 ORDER BY c.created_at DESC''', [mine, self.actor, self.actor]).fetchall()
 
     def get(self, case_id):
@@ -83,7 +86,7 @@ class CaseStore:
             case = conn.execute('SELECT * FROM research_cases WHERE id=%s', [case_id]).fetchone()
             if not case:
                 raise ValueError('Case not found.')
-            case['investigations'] = conn.execute('SELECT * FROM research_case_investigations WHERE case_id=%s ORDER BY linked_at', [case_id]).fetchall()
+            case['investigations'] = conn.execute('SELECT * FROM research_case_investigations WHERE case_id=%s AND archived_at IS NULL ORDER BY linked_at', [case_id]).fetchall()
             _annotate_links(case['investigations'], conn)
             case['history'] = conn.execute('SELECT * FROM research_case_history WHERE case_id=%s ORDER BY id DESC', [case_id]).fetchall()
             case['publications'] = conn.execute('SELECT * FROM research_case_publications WHERE case_id=%s ORDER BY revision DESC', [case_id]).fetchall()
@@ -111,7 +114,7 @@ class CaseStore:
         _, state = self._saved_investigation(investigation_id)
         signals = matching_signals(state)
         with read_connection() as conn:
-            links = conn.execute('SELECT i.case_id,i.snapshot,c.title FROM research_case_investigations i JOIN research_cases c ON c.id=i.case_id WHERE i.investigation_id<>%s', [investigation_id]).fetchall()
+            links = conn.execute('SELECT i.case_id,i.snapshot,c.title FROM research_case_investigations i JOIN research_cases c ON c.id=i.case_id WHERE i.investigation_id<>%s AND i.archived_at IS NULL', [investigation_id]).fetchall()
         matches = {}
         for link in links:
             shared = sorted(signals & matching_signals(link['snapshot']))
@@ -129,7 +132,9 @@ class CaseStore:
         exact = identifiers(state)
         # Serialize association so two researchers cannot create duplicate exact identifiers.
         conn.execute("SELECT pg_advisory_xact_lock(hashtext('research-case-association'))")
-        existing = conn.execute('SELECT case_id FROM research_case_investigations WHERE investigation_id=%s', [task['id']]).fetchone()
+        existing = conn.execute('SELECT case_id,archived_at FROM research_case_investigations WHERE investigation_id=%s', [task['id']]).fetchone()
+        if existing and existing['archived_at'] is not None:
+            return existing['case_id']
         matches = {row['case_id'] for kind, identifier in exact for row in
                    conn.execute('SELECT case_id FROM research_case_identifiers WHERE kind=%s AND identifier=%s', [kind, identifier]).fetchall()}
         if len(matches) > 1:
@@ -150,6 +155,9 @@ class CaseStore:
         conn.execute('''INSERT INTO research_cases(id,title,created_by,gold_key) VALUES (%s,%s,%s,%s)
             ON CONFLICT (id) DO NOTHING''', [case_id, task['query'], self.actor, gold_key])
         current = conn.execute('SELECT gold_key FROM research_cases WHERE id=%s FOR UPDATE', [case_id]).fetchone()
+        # Archiving may have committed while this worker waited for the case lock.
+        if conn.execute('SELECT 1 FROM research_case_investigations WHERE investigation_id=%s AND archived_at IS NOT NULL', [task['id']]).fetchone():
+            return case_id
         explicit_key = next((v for k, v in exact if k == 'case_id'), None)
         if explicit_key and current['gold_key'] != explicit_key:
             if conn.execute('SELECT 1 FROM research_case_publications WHERE case_id=%s', [case_id]).fetchone():
@@ -172,6 +180,24 @@ class CaseStore:
             VALUES (%s,%s,%s,%s,%s,%s)''', [case_id, revision, action, self.actor, reason, Jsonb(payload)])
         return revision
 
+    def archive_investigation(self, case_id, investigation_id, expected_revision):
+        """Hide a team investigation and invalidate any review choices using it."""
+        with connection() as conn, conn.transaction():
+            case = self._locked_case(conn, case_id, expected_revision)
+            link = conn.execute('''UPDATE research_case_investigations SET archived_at=now()
+                WHERE case_id=%s AND investigation_id=%s AND archived_at IS NULL
+                RETURNING investigation_id''', [case_id, investigation_id]).fetchone()
+            if not link:
+                raise ValueError('Active investigation not found in this case.')
+            prefix = investigation_id + ':'
+            before = case['fields']
+            fields = {name: field for name, field in before.items()
+                      if not any(ref.startswith(prefix) for key in ('claim_ids', 'source_ids', 'evidence')
+                                 for ref in field.get(key, []))}
+            conn.execute('UPDATE research_cases SET fields=%s WHERE id=%s', [Jsonb(fields), case_id])
+            return self._event(conn, case_id, 'archive', 'Investigation archived; excluded from case review.',
+                               {'investigation_id': investigation_id, 'before': before, 'after': fields})
+
     def contribute(self, case_id, expected_revision, field, value, status, evidence, reason, claim_ids=(), assignment_ids=()):
         if field not in GOLD_FIELDS or field == 'case_id':
             raise ValueError('Choose an editable gold field.')
@@ -181,7 +207,7 @@ class CaseStore:
             raise ValueError('Reported fields require a value.')
         with connection() as conn, conn.transaction():
             case = self._locked_case(conn, case_id, expected_revision)
-            links = conn.execute('SELECT investigation_id,snapshot FROM research_case_investigations WHERE case_id=%s', [case_id]).fetchall()
+            links = conn.execute('SELECT investigation_id,snapshot FROM research_case_investigations WHERE case_id=%s AND archived_at IS NULL', [case_id]).fetchall()
             allowed = evidence_options(links)
             if not set(evidence) <= set(allowed):
                 raise ValueError('Evidence must belong to a linked investigation.')
@@ -266,7 +292,7 @@ class CaseStore:
         missing = set(GOLD_FIELDS) - {'case_id'} - set(case['fields'])
         if missing:
             raise ValueError('Review every gold field before approval: ' + ', '.join(sorted(missing)))
-        links = conn.execute('SELECT investigation_id,owner,snapshot FROM research_case_investigations WHERE case_id=%s', [case['id']]).fetchall()
+        links = conn.execute('SELECT investigation_id,owner,snapshot FROM research_case_investigations WHERE case_id=%s AND archived_at IS NULL', [case['id']]).fetchall()
         _annotate_links(links, conn)
         projected, sources = case_evidence(links, case['fields'])
         subjects = {c.get('subject_id', 'incident') for item in projected.values() for c in item.get('claims', [])}

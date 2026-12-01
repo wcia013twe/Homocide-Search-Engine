@@ -10,6 +10,25 @@ from research_app.search_provider import SearchResponse, SearchResult
 class DatabricksTriageTests(unittest.TestCase):
     @patch("databricks.sdk.WorkspaceClient")
     @patch("research_app.research_triage.requests.post")
+    def test_duplicate_field_recovers_on_second_correction(self, post, client):
+        client.return_value.config.host = "https://workspace.example"
+        def response(rank):
+            value = Mock()
+            value.json.return_value = {"choices": [{"finish_reason": "stop", "message": {
+                "content": json.dumps({"assessments": [{"result_rank": 1, "label": "uncertain",
+                    "reason": "Insufficient excerpt", "duplicate_of_rank": rank}], "next_queries": []})}}]}
+            return value
+        post.side_effect = [response(0), response(1), response(None)]
+        result = DatabricksTriage("model")("seed", [{"result_rank": 1}])
+        self.assertEqual(post.call_count, 3)
+        self.assertEqual(len(result["correction_attempts"]), 2)
+        self.assertIsNone(result["assessments"][0]["duplicate_of_rank"])
+        feedback = post.call_args.kwargs["json"]["messages"][-1]["content"]
+        self.assertIn("Result rank 1: label=uncertain", feedback)
+        self.assertIn("set duplicate_of_rank to null", feedback)
+
+    @patch("databricks.sdk.WorkspaceClient")
+    @patch("research_app.research_triage.requests.post")
     def test_incomplete_assessments_get_one_correction_and_both_calls_are_metered(self, post, client):
         client.return_value.config.host = "https://workspace.example"
         invalid = {"assessments": [], "next_queries": []}
@@ -38,13 +57,13 @@ class DatabricksTriageTests(unittest.TestCase):
 
     @patch("databricks.sdk.WorkspaceClient")
     @patch("research_app.research_triage.requests.post")
-    def test_repeated_invalid_output_fails_after_exactly_two_calls(self, post, client):
+    def test_repeated_invalid_output_fails_after_exactly_three_calls(self, post, client):
         client.return_value.config.host = "https://workspace.example"
         post.return_value.json.return_value = {"choices": [{"finish_reason": "stop", "message": {
             "content": json.dumps({"assessments": [], "next_queries": []})}}]}
-        with self.assertRaisesRegex(ValueError, "after one correction.*Missing ranks: \\[1\\]"):
+        with self.assertRaisesRegex(ValueError, "after two corrections.*Missing ranks: \\[1\\]"):
             DatabricksTriage("model")("seed", [{"result_rank": 1}])
-        self.assertEqual(post.call_count, 2)
+        self.assertEqual(post.call_count, 3)
 
     @patch("databricks.sdk.WorkspaceClient")
     @patch("research_app.research_triage.requests.post")

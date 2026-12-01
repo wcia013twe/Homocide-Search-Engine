@@ -35,6 +35,8 @@ databricks apps deploy homocide-ai-research --source-code-path /Workspace/Users/
 
 Database migrations and app-role grants are applied explicitly through `hosting/setup_database.py` with the existing worker configuration. The database and case history are separate from the app filesystem. Researcher snapshot upload/download controls have been removed.
 
+The investigation archive action requires `sql/postgres/008_archive_investigations.sql`, included in that setup step. Apply the migration before activating the updated app and worker. Archiving hides the investigation for the team, excludes its evidence from Review, and clears saved review choices referencing it. Saved snapshots, usage records, and past Dataset publications remain intact. Cases with only archived investigations are hidden from the library.
+
 ## Verify
 
 ```sh

@@ -172,6 +172,65 @@ class CollaborationDatabaseTests(unittest.TestCase):
                        'source_ids': ['run-a:source-a']}
                 for name in GOLD_FIELDS if name != 'case_id'}
 
+    def test_archive_hides_evidence_and_saved_choices_without_deleting_snapshot(self):
+        from research_app.evidence_groups import case_evidence
+        from research_app.investigation_tasks import connection, list_case_tasks, setup as setup_tasks
+        setup_tasks()
+        revision = self.alice.get(self.case_id)['revision']
+        self.bob.review_and_approve(self.case_id, revision, self.decisions(), 'Checked evidence')
+        self.bob.link_snapshot({'id': 'run-b', 'actor': 'bob', 'query': 'Keep this investigation'},
+                               self.state, self.case_id, 'Same case')
+        before = self.alice.get(self.case_id)
+        revision = self.bob.archive_investigation(self.case_id, 'run-a', before['revision'])
+        case = self.alice.get(self.case_id)
+        self.assertEqual(case['revision'], revision)
+        self.assertEqual(case['fields'], {})
+        self.assertEqual([link['investigation_id'] for link in case['investigations']], ['run-b'])
+        self.assertEqual([task['id'] for task in list_case_tasks(self.case_id)], ['run-b'])
+        fields, sources = case_evidence(case['investigations'], case['fields'])
+        self.assertEqual(set(sources), {'run-b:source-a'})
+        self.assertEqual([claim['claim_id'] for claim in fields['Victim Age']['claims']], ['run-b:age-claim'])
+        self.assertEqual(self.alice.list_cases()[0]['investigations'], 1)
+        with connection() as conn:
+            archived = conn.execute('SELECT * FROM research_case_investigations WHERE investigation_id=%s', ['run-a']).fetchone()
+        self.assertIsNotNone(archived['archived_at'])
+        self.assertEqual(archived['snapshot'], self.state)
+        # A late worker update cannot resurrect the investigation or change the case revision.
+        self.alice.link_snapshot(self.task, {**self.state, 'late_update': True})
+        self.assertEqual(self.alice.get(self.case_id)['revision'], revision)
+        with self.assertRaises(ConflictError):
+            self.alice.review_and_approve(self.case_id, before['revision'], self.decisions(), 'Stale form')
+        with self.assertRaises(ValueError):
+            self.alice.review_and_approve(self.case_id, revision, self.decisions(), 'Archived evidence')
+        self.assertEqual(self.alice.get(self.case_id)['publications'], before['publications'])
+        self.alice.archive_investigation(self.case_id, 'run-b', revision)
+        self.assertEqual(self.alice.list_cases(), [])
+        self.assertEqual(self.alice.list_cases(mine=True), [])
+
+    def test_archive_preserves_unrelated_choices_and_rejects_wrong_case_or_revision(self):
+        other = self.bob.link_snapshot({'id': 'other', 'actor': 'bob', 'query': 'Other case'}, {})
+        case = self.alice.get(self.case_id)
+        with self.assertRaises(ValueError):
+            self.alice.archive_investigation(other, 'run-a', self.bob.get(other)['revision'])
+        with self.assertRaises(ConflictError):
+            self.alice.archive_investigation(self.case_id, 'run-a', case['revision'] - 1)
+        from research_app.investigation_tasks import connection
+        from psycopg.types.json import Jsonb
+        choices = {'City': {'value': 'Orlando', 'source_ids': ['other:source']}}
+        with connection() as conn:
+            conn.execute('UPDATE research_cases SET fields=%s WHERE id=%s', [Jsonb(choices), self.case_id])
+        revision = self.alice.archive_investigation(self.case_id, 'run-a', case['revision'])
+        self.assertEqual(self.alice.get(self.case_id)['fields'], choices)
+        with self.assertRaises(ValueError):
+            self.alice.archive_investigation(self.case_id, 'run-a', revision)
+
+    def test_archive_rolls_back_when_history_cannot_be_saved(self):
+        case = self.alice.get(self.case_id)
+        with patch.object(self.alice, '_event', side_effect=RuntimeError('History unavailable')):
+            with self.assertRaisesRegex(RuntimeError, 'History unavailable'):
+                self.alice.archive_investigation(self.case_id, 'run-a', case['revision'])
+        self.assertEqual(self.alice.get(self.case_id), case)
+
     def test_bulk_review_is_atomic_and_unchanged_reapproval_keeps_revision(self):
         decisions = self.decisions()
         revision = self.alice.get(self.case_id)['revision']

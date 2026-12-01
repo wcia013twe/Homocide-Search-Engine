@@ -9,6 +9,45 @@ from streamlit.testing.v1 import AppTest
 
 
 class CollaborationUITests(unittest.TestCase):
+    def test_archive_selected_investigation_refreshes_workspace(self):
+        tasks = [dict(id='keep', query='Real research', status='saved'),
+                 dict(id='test', query='Test investigation', status='saved')]
+        app = AppTest.from_string('''
+import streamlit as st
+from research_app.cases import _investigations
+st.session_state['research_user'] = 'researcher'
+_investigations({'id': 'case', 'revision': 7}, active=True)
+''')
+        app.session_state['case_investigation_case'] = 'test'
+        def archive(*args):
+            tasks.pop()
+        with patch('research_app.cases.list_case_tasks', side_effect=lambda case_id: list(tasks)), \
+             patch('research_app.investigation_detail.render_live'), \
+             patch('research_app.cases.CaseStore.archive_investigation', side_effect=archive) as save:
+            app.run(timeout=30)
+            app.button(key='archive_investigation_case').click().run(timeout=30)
+            self.assertFalse(app.exception)
+            save.assert_called_once_with('case', 'test', 7)
+            self.assertEqual(app.selectbox(key='case_investigation_case').value, 'keep')
+            self.assertIn('removed from case review', app.session_state['workspace_notice'])
+
+    def test_archive_stale_case_shows_warning_and_keeps_investigation(self):
+        from research_app.repository import ConflictError
+        app = AppTest.from_string('''
+import streamlit as st
+from research_app.cases import _investigations
+st.session_state['research_user'] = 'researcher'
+_investigations({'id': 'case', 'revision': 7}, active=True)
+''')
+        with patch('research_app.cases.list_case_tasks', return_value=[dict(id='test', query='Test', status='saved')]), \
+             patch('research_app.investigation_detail.render_live'), \
+             patch('research_app.cases.CaseStore.archive_investigation', side_effect=ConflictError('Case changed; reload.')):
+            app.run(timeout=30)
+            app.button(key='archive_investigation_case').click().run(timeout=30)
+            self.assertFalse(app.exception)
+            self.assertEqual(app.warning[0].value, 'Case changed; reload.')
+            self.assertEqual(app.selectbox(key='case_investigation_case').value, 'test')
+
     def test_closed_filter_uses_current_approval_and_keeps_cases_openable(self):
         cases = [dict(id='closed', title='Closed case', gold_key='record-1', revision=2, approved_revision=2,
                       investigations=1, fields={}),

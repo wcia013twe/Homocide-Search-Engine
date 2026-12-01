@@ -30,6 +30,7 @@ def render(workspace: dict, save):
 5. **Sources** lists deduplicated documents and retains their saved captures. Use **Retry Dataset update** if an approved update needs another attempt.
 ''')
         st.caption('Contributions preserve original findings and advance the case revision. New contributions need a new approval. A stale draft must be reviewed again against the current revision.')
+        st.write('To hide a test run, select it in **Investigations** and choose **Archive investigation**. It is hidden for the team, and its evidence and any saved review choices using it are removed from Review. Saved investigation data and past Dataset publications are retained. Cases with only archived investigations disappear from the library.')
         st.subheader('Read evidence status')
         st.markdown('**Reported** records a supported value. **Not Reported** and **Unclear** publish a blank value; checked sources and the decision reason explain why. Uncoded fields remain available under **Uncoded fields**.')
     with dataset:

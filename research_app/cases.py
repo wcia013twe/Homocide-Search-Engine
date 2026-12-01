@@ -146,6 +146,19 @@ def _investigations(case, active):
                 + ' · ' + by_id[task_id]['status'].replace('_', ' ').capitalize())
         if st.button('Refresh investigation', key='refresh_investigation_' + case['id']):
             st.rerun()
+        if st.button('Archive investigation', icon=':material/archive:', key='archive_investigation_' + case['id'],
+                     help='Hide this investigation for the team and exclude its evidence from Review. Saved data is retained.'):
+            try:
+                CaseStore(st.session_state['research_user']).archive_investigation(case['id'], selected, case['revision'])
+            except (ConflictError, ValueError) as exc:
+                st.warning(str(exc))
+                return
+            except Exception as exc:
+                capture_error(exc, 'cases.archive_investigation')
+                st.error('Unable to archive this investigation. Refresh and try again.')
+                return
+            st.session_state['workspace_notice'] = 'Investigation archived and removed from case review.'
+            st.rerun()
         needs_polling = bool(active and by_id[selected]['status'] in ('queued', 'running'))
         if polling != needs_polling:
             st.rerun()
