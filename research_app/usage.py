@@ -18,6 +18,8 @@ def cost_label(rows):
 
 
 def model_cost_label(row, prices):
+    if row.get('model_priced_calls'):
+        return f"${row['model_recorded_cost']:.4f}" + (' (partial)' if row['model_priced_calls'] < row['model_calls'] else '')
     price = prices.get(row['model_endpoint'])
     if not price or not row['metered_calls']:
         return 'Unavailable'
@@ -47,7 +49,7 @@ def render(workspace: dict, save):
                     usage_store.save_settings(actor, provider, endpoint)
                     st.success('Settings saved for new investigations.')
         st.subheader('Model prices')
-        st.caption('Set prices per million tokens for each endpoint. Current rates apply to all recorded usage, including older investigations.')
+        st.caption('Set prices per million tokens. New calls save the rates used at execution; older calls without saved prices use current rates for estimates.')
         prices = usage_store.model_prices(actor)
         price_endpoint = st.text_input('Endpoint for pricing', value=config['model_endpoint'])
         saved_price = prices.get(price_endpoint.strip(), {})
@@ -78,7 +80,7 @@ def render(workspace: dict, save):
                            'Model estimate': model_cost_label(row, prices)} for row in rows], hide_index=True, width='stretch')
         else:
             st.write('No investigations in this period.')
-        st.caption('Model estimates use recorded tokens and your current endpoint prices. Missing usage or prices makes estimates unavailable or partial. These are not invoice amounts.')
+        st.caption('Model estimates use recorded tokens and saved call prices where available. Missing usage or prices makes estimates unavailable or partial. These are not invoice amounts.')
     except Exception as issue_exc:
         capture_error(issue_exc, "usage.render")
         st.error('Investigation usage is temporarily unavailable. Check the database setup and try again.')

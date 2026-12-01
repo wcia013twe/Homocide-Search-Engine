@@ -1,5 +1,9 @@
 # Research agent: step 1
 
+This page describes the initial implementation. Current execution, evidence rules,
+budgets, and release checks are documented in [Research runtime](research-runtime.md).
+In particular, search excerpts no longer qualify for automatic field filling.
+
 Install the independent agent dependencies with `pip install -r hosting/requirements.txt`.
 The root UI requirements currently pin Streamlit 1.66.1, which was unavailable
 from the development package index; the agent package does not depend on Streamlit.

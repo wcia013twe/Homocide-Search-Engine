@@ -35,6 +35,26 @@ class WorkerDatabaseTests(TestCase):
         with psycopg.connect(self.dsn, autocommit=True) as conn:
             conn.execute(sql.SQL('DROP SCHEMA {} CASCADE').format(sql.Identifier(self.schema)))
 
+    def test_usage_reservations_survive_missing_receipts_and_prices_are_versioned(self):
+        from decimal import Decimal
+        from research_app import usage_store as usage
+        task = tasks.get_task('a', 'alice')
+        usage.save_model_price('alice', task['model_endpoint'], '1', '2')
+        reservation = usage.check_allowance('a', 'model', {'max_tokens': 16000})
+        call_id = usage.begin_call('a', 'model', task['model_endpoint'], reservation)
+        with tasks.read_connection() as conn:
+            saved = conn.execute('SELECT * FROM research_usage_calls WHERE id=%s', [call_id]).fetchone()
+        self.assertEqual(saved['reserved_tokens'], reservation['tokens'])
+        self.assertEqual(saved['pricing_snapshot']['version'], reservation['pricing']['version'])
+        usage.save_model_price('alice', task['model_endpoint'], '100', '200')
+        usage.finish_call(call_id, usage={'prompt_tokens': 1000, 'completion_tokens': 1000})
+        with tasks.read_connection() as conn:
+            saved = conn.execute('SELECT * FROM research_usage_calls WHERE id=%s', [call_id]).fetchone()
+        self.assertEqual(saved['cost_usd'], Decimal('.003'))
+        with patch.dict(os.environ, {'HR_RESEARCH_MODEL_BUDGET_USD': '.001'}):
+            with self.assertRaises(usage.ResearchAllowanceReached):
+                usage.check_allowance('a', 'model', {'max_tokens': 16000})
+
     def test_submission_and_claim_are_durable_and_exclusive(self):
         def take(_):
             with tasks.connection() as conn:

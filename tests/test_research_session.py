@@ -85,7 +85,7 @@ class ResearchSessionTests(unittest.TestCase):
                     self.assertFalse(session.inspect('automatic', 'researcher').next)
                 search.assert_called_once()
 
-    def test_automatic_profile_search_uses_three_rounds_of_queries(self):
+    def test_automatic_profile_search_stops_after_two_searches_without_usable_evidence(self):
         with tempfile.TemporaryDirectory() as directory:
             search = Mock(side_effect=lambda provider, query: response(query))
             fields = ('age', 'city', 'location', 'agency', 'manner', 'case_number')
@@ -94,10 +94,10 @@ class ResearchSessionTests(unittest.TestCase):
                               decide_claims=lambda seed, claims, sources, profile: {'answers': {}},
                               required_fields=fields) as session:
                 result = session.start('rounds', 'researcher', 'seed', automatic_searches=True)
-                self.assertEqual(result['search_round'], 3)
-                self.assertEqual(result['search_count'], 7)
+                self.assertEqual(result['search_round'], 2)
+                self.assertEqual(result['search_count'], 2)
                 self.assertEqual([item['search_round'] for item in result['search_history']],
-                                 [1] + [2] * 3 + [3] * 3)
+                                 [1, 2])
                 self.assertEqual(search.call_args_list[1].args[1], '"Padmini Waldron" DeLand updates')
                 self.assertFalse(session.inspect('rounds', 'researcher').next)
                 self.assertEqual(result['status'], 'ready_for_case_review')

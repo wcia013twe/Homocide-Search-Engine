@@ -1,7 +1,7 @@
 """Pure evidence grouping shared by live, review, and published views."""
 from copy import deepcopy
 
-from research_app.coding_review import _value_key, normalized_value
+from research_app.coding_review import _value_key, normalized_value, claim_value
 
 
 def group_field_sources(claims, sources, selected_claim_ids=()):
@@ -9,7 +9,7 @@ def group_field_sources(claims, sources, selected_claim_ids=()):
     selected = set(selected_claim_ids)
     groups = {}
     for claim in claims:
-        value, source_id = claim['value'], claim['source_id']
+        value, source_id = claim_value(claim), claim['source_id']
         source_record = sources.get(source_id)
         document_id = source_identity(source_id, source_record or {})
         key = (claim.get('subject_id', 'incident'), _value_key(normalized_value(value)))
@@ -59,7 +59,7 @@ def state_evidence(state, investigation_id=None):
         target['claim_ids'].extend(prefix + key for key in item.get('claim_ids', []))
         if item.get('reason'):
             target['reason'] = item['reason']
-        values = {_value_key(normalized_value(c['value'])) for c in target['claims']}
+        values = {_value_key(normalized_value(claim_value(c))) for c in target['claims']}
         if len(values) > 1:
             target['conflicting'] = True
     relocated = []

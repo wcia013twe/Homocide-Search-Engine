@@ -50,21 +50,6 @@ def plan_collection(seed, sources, previous_sources, gaps, search_history,
     # Preserve useful model proposals, including expanded names or local context.
     for proposal in triage_proposals:
         add(proposal["query"], proposal["target_gap"], proposal["reason"], proposal.get("based_on_ranks"))
-    # Reserve collection as a goal even when the profile is already populated.
-    if not proposals:
-        for suffix in ("incident updates", "investigation public records", "case reporting"):
-            add(f"{seed} {suffix}", "case_collection",
-                "Look for additional case information across reporting and public records.")
-            if proposals:
-                break
-    for gap in gaps:
-        field = gap["field"]
-        suffix = " conflicting reports" if gap["reason"] == "conflicting" else ""
-        add(f"{seed} {field.replace('_', ' ')}{suffix}", field,
-            f"Address the {gap['reason']} coded field using additional source material.")
-    if not proposals or (not gaps and len(proposals) < 3):
-        for suffix in ("incident updates", "investigation public records", "case reporting"):
-            add(f"{seed} {suffix}", "case_collection",
-                "Look for additional case information across reporting and public records.")
+    # Missing fields alone are not evidence that another useful search exists.
     return dict(next_queries=proposals, collection_review_recommended=review_recommended,
                 collection_stop_reason=reason, new_source_ids=new_source_ids)

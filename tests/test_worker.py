@@ -93,7 +93,7 @@ class WorkerTests(unittest.TestCase):
                 self.assertTrue(any(task.interrupts for task in session.inspect('worker-case', 'alice').tasks))
             with open_session(directory, triage) as session:
                 self.assertEqual(session.inspect('worker-case', 'alice').values['search_count'], 1)
-        self.assertGreaterEqual(len(observed), 3)
+        self.assertEqual(len(observed), 1)
 
     def test_publication_failure_does_not_claim_success(self):
         with patch('research_app.collaboration.CaseStore') as store:

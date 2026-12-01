@@ -79,10 +79,15 @@ def execute(command):
         return 'published'
     task = tasks.get_task(command['investigation_id'], actor)
     key = scoped_session_id(task['id'], actor)
+    last_stage = None
     def report_stage(stage):
+        nonlocal last_stage
+        if stage == last_stage:
+            return
         with tasks.connection() as conn:
             conn.execute('UPDATE investigation_tasks SET stage=%s,heartbeat_at=now() WHERE id=%s AND actor=%s',
                          [stage, task['id'], actor])
+        last_stage = stage
     with open_hosted_session(key, report_stage=report_stage, investigation_id=task['id'], model_endpoint=task.get('model_endpoint')) as session:
         saved_evidence = None
         def progress(snapshot):

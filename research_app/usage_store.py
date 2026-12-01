@@ -1,8 +1,16 @@
 """Investigation settings and provider-reported usage."""
 import os
+import json
+from decimal import Decimal
+from hashlib import sha256
+from psycopg.types.json import Jsonb
 from uuid import uuid4
 
 from research_app.investigation_tasks import connection, read_connection
+
+
+class ResearchAllowanceReached(RuntimeError):
+    """A normal handoff to review, rather than a failed investigation."""
 
 
 def settings(actor):
@@ -20,17 +28,60 @@ def save_settings(actor, provider, endpoint):
             [actor, provider, endpoint.strip()])
 
 
-def begin_call(investigation_id, kind, provider):
+def begin_call(investigation_id, kind, provider, reservation=None):
     call_id = str(uuid4())
+    reservation = reservation or {}
     with connection() as conn:
-        conn.execute('INSERT INTO research_usage_calls(id,investigation_id,kind,provider) VALUES (%s,%s,%s,%s)',
-                     [call_id, investigation_id, kind, provider])
+        conn.execute('''INSERT INTO research_usage_calls(id,investigation_id,kind,provider,reserved_tokens,reserved_cost_usd,pricing_snapshot)
+            VALUES (%s,%s,%s,%s,%s,%s,%s)''',
+            [call_id, investigation_id, kind, provider, reservation.get('tokens'), reservation.get('cost'),
+             Jsonb(reservation['pricing']) if reservation.get('pricing') else None])
     return call_id
+
+
+def check_allowance(investigation_id, kind, request=None, *, final_coding=False):
+    """Bound calls and conservatively reserve tokens, including unmetered attempts."""
+    with read_connection() as conn:
+        row = conn.execute('''SELECT count(*) AS calls,
+            coalesce(sum(coalesce(input_tokens+output_tokens,reserved_tokens,116000)),0) AS tokens,
+            coalesce(sum(coalesce(cost_usd,reserved_cost_usd)),0) AS cost,
+            count(*) FILTER (WHERE cost_usd IS NULL AND reserved_cost_usd IS NULL) AS unpriced
+            FROM research_usage_calls WHERE investigation_id=%s AND kind=%s''',
+            [investigation_id, kind]).fetchone()
+        rates = conn.execute('''SELECT p.input_price,p.output_price FROM investigation_tasks t
+            JOIN research_model_prices p ON p.actor=t.actor AND p.endpoint=t.model_endpoint WHERE t.id=%s''',
+            [investigation_id]).fetchone() if kind == 'model' else None
+    limit = (24 if final_coding else 23) if kind == 'model' else 7
+    input_reserve = len(json.dumps(request or {}).encode('utf-8')) + 1024
+    output_reserve = (request or {}).get('max_tokens', 0)
+    reserve = input_reserve + output_reserve if kind == 'model' else 0
+    token_limit = 500000 if final_coding else 436000
+    if row['calls'] >= limit or (kind == 'model' and row['tokens'] + reserve > token_limit):
+        raise ResearchAllowanceReached('Research usage allowance reached. Review saved findings before continuing.')
+    reservation = {'tokens': reserve}
+    if rates:
+        pricing = {key: str(rates[key]) for key in ('input_price', 'output_price')}
+        pricing['version'] = sha256(json.dumps(pricing, sort_keys=True).encode()).hexdigest()
+        cost = (Decimal(pricing['input_price']) * input_reserve + Decimal(pricing['output_price']) * output_reserve) / 1000000
+        limit = Decimal(os.environ.get('HR_RESEARCH_MODEL_BUDGET_USD', '5'))
+        if not limit.is_finite() or limit <= 0:
+            raise ValueError('Model budget must be a positive finite dollar amount.')
+        coding_reserve = ((Decimal(pricing['input_price']) * 56000 + Decimal(pricing['output_price']) * 8000)
+                          / 1000000) if not final_coding else Decimal(0)
+        if row['unpriced'] or row['cost'] + cost + coding_reserve > limit:
+            raise ResearchAllowanceReached('Configured-price model allowance reached or earlier cost is unknown. Review saved findings.')
+        reservation.update(cost=cost, pricing=pricing)
+    return reservation
 
 
 def finish_call(call_id, cost=None, usage=None):
     usage = usage or {}
     with connection() as conn:
+        pricing = conn.execute('SELECT pricing_snapshot FROM research_usage_calls WHERE id=%s', [call_id]).fetchone()
+        if pricing and pricing['pricing_snapshot'] and usage.get('prompt_tokens') is not None and usage.get('completion_tokens') is not None:
+            rates = pricing['pricing_snapshot']
+            cost = (Decimal(rates['input_price']) * usage['prompt_tokens'] +
+                    Decimal(rates['output_price']) * usage['completion_tokens']) / 1000000
         conn.execute('UPDATE research_usage_calls SET cost_usd=%s,input_tokens=%s,output_tokens=%s WHERE id=%s',
                      [cost, usage.get('prompt_tokens'), usage.get('completion_tokens'), call_id])
 
@@ -42,6 +93,8 @@ def runs(actor, days):
             count(c.cost_usd) FILTER (WHERE c.kind='search' AND c.provider='Exa') AS priced_calls,
             sum(c.cost_usd) FILTER (WHERE c.kind='search' AND c.provider='Exa') AS cost,
             count(c.id) FILTER (WHERE c.kind='model') AS model_calls,
+            count(c.cost_usd) FILTER (WHERE c.kind='model' AND c.pricing_snapshot IS NOT NULL) AS model_priced_calls,
+            sum(c.cost_usd) FILTER (WHERE c.kind='model' AND c.pricing_snapshot IS NOT NULL) AS model_recorded_cost,
             count(c.id) FILTER (WHERE c.kind='model' AND c.provider=t.model_endpoint AND c.input_tokens IS NOT NULL AND c.output_tokens IS NOT NULL) AS metered_calls,
             sum(c.input_tokens) FILTER (WHERE c.kind='model' AND c.provider=t.model_endpoint AND c.input_tokens IS NOT NULL AND c.output_tokens IS NOT NULL) AS input_tokens,
             sum(c.output_tokens) FILTER (WHERE c.kind='model' AND c.provider=t.model_endpoint AND c.input_tokens IS NOT NULL AND c.output_tokens IS NOT NULL) AS output_tokens

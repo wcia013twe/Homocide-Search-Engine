@@ -15,7 +15,7 @@ class EvidenceTests(unittest.TestCase):
             attributed_claim({**claim, 'locator': dict(start=0, end=2, page=None)}, {'s': source})
 
     def test_subjects_do_not_conflict_with_each_other(self):
-        sources = {'s': source_record('s', url='https://example.com', text='47 and 49')}
+        sources = {'s': source_record('s', url='https://example.com', text='47 and 49', evidence_kind='source_text')}
         claims = [dict(claim_id=subject, subject_id=subject, field='age', value=value,
                        source_id='s', passage=str(value))
                   for subject, value in [('victim_1', 47), ('offender_1', 49)]]

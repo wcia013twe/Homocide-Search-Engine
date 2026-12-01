@@ -1,6 +1,8 @@
 """First research graph: validate a seed, search, and pause for inspection."""
 from dataclasses import asdict
 from datetime import datetime, timezone
+from time import perf_counter
+import logging
 from typing import Callable, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -40,10 +42,20 @@ class ResearchState(TypedDict, total=False):
     automatic_searches: bool
     search_round: int
     round_queries: list[str]
+    round_query_targets: dict
     query_plan: dict
     automatic_coded_fields: dict
     extracted_claims: list[dict]
     extracted_source_versions: dict
+    extraction_search_count: int
+    extraction_issues: list[dict]
+    collection_search_count: int
+    changed_source_ids: list[str]
+    no_gain_searches: int
+    research_started_at: str
+    validation_cache: dict
+    budget_exhausted: str
+    stage_timings: list[dict]
 
 
 def build_research_graph(
@@ -79,7 +91,8 @@ def build_research_graph(
         provider = state.get("provider", "Exa")
         if provider not in ("Exa", "Brave"):
             raise ValueError("Provider must be Exa or Brave.")
-        return {"query": query, "seed_query": state.get("seed_query", query), "provider": provider, "status": "searching"}
+        return {"query": query, "seed_query": state.get("seed_query", query), "provider": provider, "status": "searching",
+                'research_started_at': state.get('research_started_at') or datetime.now(timezone.utc).isoformat()}
 
     def discover(state: ResearchState):
         response = search(state["provider"], state["query"])
@@ -124,11 +137,28 @@ def build_research_graph(
         from research_app.research_review import ReviewDecision
 
         terminal = "prepare_coding" if extract_claims is not None else END
+        if state.get('budget_exhausted'):
+            return Command(goto=terminal)
         automatic = state.get("automatic_searches", False)
         if automatic and extract_claims is not None:
+            started = state.get('research_started_at')
+            elapsed = (datetime.now(timezone.utc) - datetime.fromisoformat(started)).total_seconds() if started else 0
+            if elapsed >= 480:
+                return Command(goto=terminal, update={'round_queries': [], 'status': 'budget_reached',
+                    'stop_reason': 'Research time allowance reached; reserving time for coding and saving.'})
+            if state.get('no_gain_searches', 0) >= 2:
+                return Command(goto=terminal, update={'round_queries': [], 'status': 'review_recommended',
+                    'stop_reason': 'Two searches added no usable evidence. Review findings or explicitly continue research.'})
             # A round can contain several searches. Finish its queue before
             # planning the next pass from the accumulated profile.
             queued = state.get("round_queries", [])
+            targets = state.get('round_query_targets', {})
+            def still_needed(query):
+                target = targets.get(query, '').lower().replace('_', ' ')
+                matching = [field for name, field in state.get('profile', {}).items()
+                            if name.lower().replace('_', ' ').split('.')[-1] == target]
+                return not matching or any(field.get('value') is None or field.get('conflicting') for field in matching)
+            queued = [query for query in queued if still_needed(query)]
             if queued:
                 return Command(goto="discover", update={"query": queued[0], "round_queries": queued[1:], "status": "searching"})
             round_number = state.get("search_round", 1)
@@ -145,6 +175,8 @@ def build_research_graph(
             if not queries:
                 return Command(goto=terminal, update={"status": "no_next_query", "stop_reason": "No unsearched proposed queries remain."})
             return Command(goto="discover", update={"query": queries[0], "round_queries": queries[1:],
+                                                     'round_query_targets': {p['query'].strip(): p['target_gap']
+                                                         for p in state.get('triage', {}).get('next_queries', [])},
                                                      "search_round": round_number + 1, "status": "searching"})
         if not state["results"]:
             return Command(goto=terminal)
@@ -192,9 +224,7 @@ def build_research_graph(
                                             "stop_reason": "The selected query was already searched."})
         return Command(goto="discover", update={**updates, "query": query, "status": "searching"})
 
-    def fill_profile(state: ResearchState):
-        from research_app.research_profile import update_profile
-
+    def collect_documents(state: ResearchState):
         if report_stage is not None:
             report_stage('collecting_sources')
         previous_sources = state.get("sources", {})
@@ -214,6 +244,13 @@ def build_research_graph(
                     source_id, url=r["url"], text=r.get("snippet") or "",
                     title=r.get("title"), published_at=r.get("published_date"),
                     search_run_id=state.get("search_run_id"), result_rank=r["result_rank"])
+        return {'sources': sources, 'previous_sources': previous_sources,
+                'collection_search_count': state['search_count']}
+
+    def collect_and_extract(state: ResearchState):
+        if state.get('collection_search_count') != state['search_count']:
+            state = {**state, **collect_documents(state)}
+        sources, previous_sources = state['sources'], state.get('previous_sources', {})
         seed = state.get("seed_query", state["query"])
         if report_stage is not None:
             report_stage('extracting_claims')
@@ -222,30 +259,75 @@ def build_research_graph(
         changed = {key: source for key, source in sources.items()
                    if versions[key] != state.get('extracted_source_versions', {}).get(key)}
         claims = [c for c in state.get('extracted_claims', []) if c['source_id'] in sources and c['source_id'] not in changed]
-        if changed:
+        usable = {key: source for key, source in changed.items()
+                  if source.get('evidence_kind') != 'search_excerpt'}
+        if usable:
             contextual = getattr(type(extract_claims), 'extract_new', None)
-            extracted = (contextual(extract_claims, seed, changed, state.get('profile', {}))
-                         if contextual else extract_claims(seed, changed))
-            claims.extend(attributed_claim(c, changed) for c in extracted)
+            extracted = (contextual(extract_claims, seed, usable, state.get('profile', {}))
+                         if contextual else extract_claims(seed, usable))
+            claims.extend(attributed_claim(c, usable) for c in extracted)
+        issues = [issue for issue in state.get('extraction_issues', []) if issue.get('source_id') not in usable]
+        current_issues = getattr(extract_claims, 'extraction_issues', [])
+        if usable and isinstance(current_issues, list):
+            issues.extend(current_issues)
+        return {'sources': sources, 'previous_sources': previous_sources,
+                'extraction_issues': issues,
+                'extracted_claims': claims, 'extracted_source_versions': versions,
+                'changed_source_ids': list(changed), 'extraction_search_count': state['search_count']}
+
+    def fill_profile(state: ResearchState):
+        from research_app.research_profile import update_profile, FILL_RUBRIC_VERSION, validation_context
+
+        # Old checkpoints may already point here without an extraction checkpoint.
+        if state.get('extraction_search_count') != state['search_count']:
+            state = {**state, **collect_and_extract(state)}
+        sources, previous_sources = state['sources'], state.get('previous_sources', {})
+        claims, versions = state['extracted_claims'], state['extracted_source_versions']
+        changed = state.get('changed_source_ids', [])
+        seed = state.get('seed_query', state['query'])
         if report_stage is not None:
             report_stage('validating_claims')
-        # New context can change attribution, so reconsider cached candidates when evidence grows.
-        decision = decide_claims(seed, claims, sources, state.get("profile", {})) if changed else {'answers': {}}
-        updated = update_profile(state.get("profile", {}), claims if changed else [], sources, decision["answers"], required_fields)
+        from research_app.evidence_registry import identity
+        new_claims = [c for c in claims if c['source_id'] in changed]
+        affected = {(c['subject_id'], c['field']) for c in new_claims}
+        outdated = any(c.get('rubric_version') != FILL_RUBRIC_VERSION
+                       for field in state.get('profile', {}).values() for c in field.get('claims', []))
+        old_subjects = {c['subject_id'] for c in claims if c['source_id'] not in changed}
+        ambiguous_identity = outdated or any(c['subject_id'] not in old_subjects or 'identity' in c['field'].lower()
+                                            for c in new_claims)
+        candidates = [c for c in claims if ambiguous_identity or (c['subject_id'], c['field']) in affected] if changed or outdated else []
+        cache = dict(state.get('validation_cache', {}))
+        relevant_profile = {key: field for key, field in state.get('profile', {}).items()
+                            if ambiguous_identity or any(c['claim_id'] in {x['claim_id'] for x in candidates}
+                                for c in field.get('claims', []))}
+        cache_key = identity(FILL_RUBRIC_VERSION, seed, candidates, validation_context(candidates, sources), relevant_profile)
+        decision = cache.get(cache_key)
+        if decision is None:
+            decision = decide_claims(seed, candidates, sources, relevant_profile) if candidates else {'answers': {}}
+        updated = update_profile(state.get("profile", {}), candidates, sources, decision["answers"], required_fields)
+        if candidates:
+            cache[cache_key] = {'answers': decision['answers']}
         from research_app.collection_planning import plan_collection
         plan = plan_collection(seed, sources, previous_sources, updated["gaps"],
                                state["search_history"], state.get("triage", {}).get("next_queries", []),
                                result_ranks=[r["result_rank"] for r in state["results"]])
+        usable_new = [key for key in plan['new_source_ids'] if sources[key].get('evidence_kind') != 'search_excerpt']
+        current_urls = {result['url'] for result in state['results']}
+        retrieval_failed = any(source.get('retrieval_status') == 'failed' and source['url'] in current_urls
+                               for source in sources.values())
+        no_gain = 0 if usable_new or retrieval_failed else state.get('no_gain_searches', 0) + 1
         triage_output = {**state.get("triage", {}), "next_queries": plan.pop("next_queries")}
         event = {"search_run_id": state.get("search_run_id"), "claims": claims, "sources": sources, **decision}
-        if record_profile is not None:
+        if record_profile is not None and candidates:
             event["artifact_path"] = record_profile(state["search_run_id"], {**event, **updated})
             event = {key: value for key, value in event.items() if key not in ('sources', 'request', 'response', 'claims')}
         history = [{key: value for key, value in old.items() if key not in ('sources', 'request', 'response')}
                    if old.get('artifact_path') else old for old in state.get('field_decisions', [])]
         return {**updated, **plan, "sources": sources, "previous_sources": {}, "triage": triage_output,
+                'no_gain_searches': no_gain,
+                'validation_cache': cache,
                 "extracted_claims": claims, "extracted_source_versions": versions,
-                "field_decisions": history + ([event] if changed else []),
+                "field_decisions": history + ([event] if candidates else []),
                 "status": "awaiting_review",
                 "stop_reason": "Review collected evidence and decide whether to continue collection."}
 
@@ -253,6 +335,7 @@ def build_research_graph(
         # Plan at round boundaries, using the evidence accumulated across searches.
         planner = getattr(type(triage), "plan_queries", None)
         if (planner is None or not state.get("automatic_searches") or state.get("round_queries")
+                or state.get('no_gain_searches', 0) >= 2
                 or state.get("search_round", 1) >= max_searches or not state.get("results")):
             return {}
         context = {
@@ -290,20 +373,44 @@ def build_research_graph(
         if record_profile is not None:
             event['artifact_path'] = record_profile(state['search_run_id'], event)
         return {'coded_fields': automatic, 'coding_review': event, 'status': 'ready_for_case_review',
-                'stop_reason': 'Research complete. Resolve coding and approve the case in the case Review tab.'}
+                'stop_reason': state.get('stop_reason') or 'Research complete. Resolve coding and approve the case in the case Review tab.'}
+
+    def bounded(node):
+        def run(state):
+            if state.get('budget_exhausted') and node.__name__ != 'prepare_coding':
+                return {}
+            from research_app.usage_store import ResearchAllowanceReached
+            started = perf_counter()
+            try:
+                if report_stage is not None and node.__name__ in ('discover', 'inspect_results', 'plan_next_queries'):
+                    report_stage(node.__name__)
+                updates = node(state)
+            except ResearchAllowanceReached as exc:
+                updates = {'budget_exhausted': str(exc), 'stop_reason': str(exc), 'round_queries': []}
+            finally:
+                logging.getLogger(__name__).info('Research stage %s completed in %.3fs', node.__name__, perf_counter() - started)
+            updates['stage_timings'] = state.get('stage_timings', []) + [
+                {'stage': node.__name__, 'seconds': round(perf_counter() - started, 3),
+                 'search_count': state.get('search_count', 0)}]
+            return updates
+        return run
 
     graph = StateGraph(ResearchState)
     graph.add_node("validate_seed", validate_seed)
-    graph.add_node("discover", discover)
-    graph.add_node("inspect_results", inspect_results)
+    graph.add_node("discover", bounded(discover))
+    graph.add_node("inspect_results", bounded(inspect_results))
     graph.add_edge(START, "validate_seed")
     graph.add_edge("validate_seed", "discover")
     graph.add_edge("discover", "inspect_results")
     last_node = "inspect_results"
     if extract_claims is not None:
-        graph.add_node("fill_profile", fill_profile)
-        graph.add_edge("inspect_results", "fill_profile")
-        graph.add_node("plan_next_queries", plan_next_queries)
+        graph.add_node("fill_profile", bounded(fill_profile))
+        graph.add_node("collect_documents", bounded(collect_documents))
+        graph.add_node("collect_and_extract", bounded(collect_and_extract))
+        graph.add_edge("inspect_results", "collect_documents")
+        graph.add_edge("collect_documents", "collect_and_extract")
+        graph.add_edge("collect_and_extract", "fill_profile")
+        graph.add_node("plan_next_queries", bounded(plan_next_queries))
         graph.add_edge("fill_profile", "plan_next_queries")
         last_node = "plan_next_queries"
     if review:
@@ -311,7 +418,7 @@ def build_research_graph(
         graph.add_node("review_next", review_next, destinations=destinations)
         graph.add_edge(last_node, "review_next")
         if extract_claims is not None:
-            graph.add_node("prepare_coding", prepare_coding)
+            graph.add_node("prepare_coding", bounded(prepare_coding))
             graph.add_edge("prepare_coding", "final_coding")
             graph.add_node("final_coding", final_coding)
             graph.add_edge("final_coding", END)

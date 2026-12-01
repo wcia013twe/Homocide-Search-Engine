@@ -69,16 +69,18 @@ class ExploreSearchTests(unittest.TestCase):
                 alice.save(invalid, 2)
             self.assertEqual(alice.load()[0], restored)
 
+    @patch("research_app.model_request.requests.post")
     @patch("databricks.sdk.WorkspaceClient")
     @patch.dict("os.environ", {"HR_RESEARCH_MODEL_ENDPOINT": "fixture-endpoint"})
-    def test_reuses_claim_adapter_with_lightweight_instructions(self, client):
-        client.return_value.api_client.do.return_value = {"choices": [{"finish_reason": "stop",
+    def test_reuses_claim_adapter_with_lightweight_instructions(self, client, post):
+        client.return_value.config.host = 'https://workspace.example'
+        post.return_value.json.return_value = {"choices": [{"finish_reason": "stop",
             "message": {"content": json.dumps({"claims": [claim()]})}}]}
         leads = extract_leads(response(), lead_extractor())
         self.assertEqual(len(leads), 1)
-        request = client.return_value.api_client.do.call_args.kwargs["body"]
+        request = post.call_args.kwargs["json"]
         self.assertIn("A single name", request["messages"][0]["content"])
-        self.assertEqual(client.return_value.api_client.do.call_count, 1)
+        self.assertEqual(post.call_count, 1)
 
     @patch.dict("os.environ", {"HR_RESEARCH_MODEL_ENDPOINT": ""})
     def test_missing_model_configuration_is_actionable(self):

@@ -42,9 +42,14 @@ class ResearchSession:
     def _invoke(self, value, config):
         if self.progress is None:
             return self.graph.invoke(value, config)
-        for _ in self.graph.stream(value, config, stream_mode="updates"):
-            self.progress(self.graph.get_state(config))
-        return self.graph.get_state(config).values
+        for updates in self.graph.stream(value, config, stream_mode="updates"):
+            if any(isinstance(update, dict) and set(update) &
+                   {'sources', 'profile', 'field_decisions', 'coded_fields', 'budget_exhausted'}
+                   for update in updates.values()):
+                self.progress(self.graph.get_state(config))
+        snapshot = self.graph.get_state(config)
+        self.progress(snapshot)
+        return snapshot.values
 
     def _config(self, session_id):
         if not session_id or len(session_id) > 200:

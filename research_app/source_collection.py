@@ -1,5 +1,6 @@
 """Collect bounded public web documents into the existing evidence audit volume."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -9,6 +10,7 @@ import ipaddress
 from pathlib import Path
 import socket
 import ssl
+from threading import BoundedSemaphore
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -111,7 +113,23 @@ def collect_sources(results, assessments, search_run_id, *, existing_sources=Non
     eligible = {item['result_rank'] for item in assessments
                 if item['label'] in ('candidate_evidence', 'primary_target', 'uncertain')}
     known = {source['url']: source_id for source_id, source in sources.items()
-             if source.get('retrieval_status') == 'retrieved'}
+             if source.get('retrieval_status') in ('retrieved', 'failed')}
+    pending = list(dict.fromkeys(result['url'] for result in results
+                                if result['result_rank'] in eligible and result['url'] not in known))
+    hosts = {urlsplit(url).hostname: BoundedSemaphore(2) for url in pending}
+
+    def retrieve(url):
+        with hosts[urlsplit(url).hostname]:
+            try:
+                outcome = fetch(url)
+                if not isinstance(outcome.get('text'), str) or not outcome['text'].strip():
+                    raise ValueError('Source contains no readable text.')
+                return outcome, None
+            except (ValueError, OSError, http.client.HTTPException) as exc:
+                return None, str(exc)
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        fetched = dict(zip(pending, executor.map(retrieve, pending)))
     for result in results:
         if result['result_rank'] not in eligible:
             continue
@@ -122,14 +140,7 @@ def collect_sources(results, assessments, search_run_id, *, existing_sources=Non
             _associate(sources[known[url]], association)
             continue
         fetched_at = datetime.now(timezone.utc).isoformat()
-        outcome = None
-        error = None
-        try:
-            outcome = fetch(url)
-            if not isinstance(outcome.get('text'), str) or not outcome['text'].strip():
-                raise ValueError('Source contains no readable text.')
-        except (ValueError, OSError, http.client.HTTPException) as exc:
-            error = str(exc)
+        outcome, error = fetched[url]
         text = outcome['text'] if outcome and error is None else result.get('snippet') or ''
         kind = 'source_text' if error is None else 'search_excerpt'
         identity = url + '\n' + kind + '\n' + text
@@ -150,6 +161,5 @@ def collect_sources(results, assessments, search_run_id, *, existing_sources=Non
             # Storage failures propagate: retrieval must never pretend an audit write succeeded.
             _write_json(path, {'source': source, 'response': outcome})
         sources[source_id] = source
-        if error is None:
-            known[url] = source_id
+        known[url] = source_id
     return sources

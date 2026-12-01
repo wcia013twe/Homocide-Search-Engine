@@ -172,7 +172,14 @@ def _review(store, case, fields, sources, latest):
     st.subheader('Review case evidence')
     st.caption('Compare findings across investigations. Choose conflicting values before approving this case for Dataset.')
     if latest:
-        st.caption(f"Approved revision {latest['revision']} · Dataset: {latest['status']}")
+        latest_seen = latest
+        @st.fragment(run_every='2s' if latest['status'] == 'pending' else None)
+        def publication_status():
+            nonlocal latest_seen
+            if latest_seen['status'] == 'pending':
+                latest_seen = store.latest_publication(case['id']) or latest_seen
+            st.caption(f"Approved revision {latest_seen['revision']} · Dataset: {latest_seen['status']}")
+        publication_status()
     if not sources:
         st.info('No saved sources yet. Review becomes available when an investigation saves evidence.')
         return

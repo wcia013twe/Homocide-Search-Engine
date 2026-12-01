@@ -31,17 +31,42 @@ class CollectionTests(unittest.TestCase):
             fetch.assert_called_once()
 
     def test_failure_keeps_explicit_excerpt(self):
-        sources = collect_sources(self.results, self.assessments, 'run', fetch=Mock(side_effect=ValueError('Unsupported PDF')))
+        fetch = Mock(side_effect=ValueError('Unsupported PDF'))
+        sources = collect_sources(self.results, self.assessments, 'run', fetch=fetch)
         source = next(iter(sources.values()))
         self.assertEqual(source['text'], 'Excerpt')
         self.assertEqual(source['evidence_kind'], 'search_excerpt')
         self.assertEqual(source['retrieval_status'], 'failed')
         self.assertEqual(source['retrieval_error'], 'Unsupported PDF')
+        again = collect_sources(self.results, self.assessments, 'retry', existing_sources=sources, fetch=fetch)
+        self.assertEqual(len(again), 1)
+        fetch.assert_called_once()
 
     def test_triage_exclusions_are_not_fetched(self):
         fetch = Mock()
         self.assertEqual(collect_sources(self.results, [dict(result_rank=1, label='irrelevant')], 'run', fetch=fetch), {})
         fetch.assert_not_called()
+
+    def test_fetches_overlap_with_bounded_host_concurrency_and_stable_order(self):
+        from threading import Lock
+        from time import sleep
+        lock = Lock()
+        active = 0
+        peak = 0
+        def fetch(url):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            sleep(.03)
+            with lock:
+                active -= 1
+            return {'text': url}
+        results = [dict(result_rank=i, url=f'https://example.com/{i}') for i in range(1, 7)]
+        sources = collect_sources(results, [dict(result_rank=i, label='candidate_evidence') for i in range(1, 7)],
+                                  'run', fetch=fetch)
+        self.assertEqual(peak, 2)
+        self.assertEqual([s['url'] for s in sources.values()], [r['url'] for r in results])
 
     def test_private_and_mixed_dns_are_rejected(self):
         for addresses in [['127.0.0.1'], ['8.8.8.8', '10.1.2.3'], ['::1']]:

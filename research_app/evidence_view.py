@@ -59,6 +59,8 @@ def _render_fields(names, fields, sources, mode, key, compact, decisions=None):
                             if claim.get('inferred'):
                                 st.caption('Inferred from the following passage')
                             st.text(claim.get('passage') or 'Supporting passage unavailable')
+                            if claim.get('normalized_value') and claim['normalized_value'] != claim['value']:
+                                st.caption('Original reported value: ' + str(claim['value']))
                             locator = claim.get('locator')
                             if locator:
                                 st.caption(f"Locator: {locator}")

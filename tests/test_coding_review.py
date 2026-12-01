@@ -76,9 +76,11 @@ class CodingReviewTests(unittest.TestCase):
             'Date Of Death': {'value': '2020-01-02', 'claim_ids': ['date'], 'confidence': .95,
                               'reason': 'The source says she was killed that day.', 'inferred': True}}
         coded = automatic_coding(profile, sources, proposals, ('Date Of Death',))
-        self.assertEqual(set(coded), {'Victim Gender', 'Date Of Death'})
-        self.assertTrue(coded['Date Of Death']['inferred'])
-        self.assertEqual(coded['Date Of Death']['supporting_claims'][0]['passage'], date_claim['passage'])
+        self.assertEqual(set(coded), {'Victim Gender'})
+        validated_death = {**date_claim, 'decision': {'supported_relation': 'death'}}
+        direct = {'Date Of Death': {**proposals['Date Of Death'], 'inferred': False}}
+        self.assertIn('Date Of Death', automatic_coding({'Date Of Death': {'claims': [validated_death]}}, sources, direct))
+        self.assertEqual(automatic_coding({'Date Of Death': {'claims': [date_claim]}}, sources, direct), {})
         profile['Victim Gender']['claims'].append({**female, 'claim_id': 'm', 'value': 'Male'})
         proposals['Date Of Death']['confidence'] = .7
         self.assertEqual(automatic_coding(profile, sources, proposals, ('Date Of Death',)), {})
@@ -91,3 +93,5 @@ class CodingReviewTests(unittest.TestCase):
         proposal = {'gender': {'value': 'female', 'claim_ids': ['a'], 'confidence': .99,
                                'reason': 'Reported', 'inferred': False}}
         self.assertEqual(automatic_coding({'gender': {'claims': [claim]}}, {'s': {'text': 'other'}}, proposal), {})
+        self.assertEqual(automatic_coding({'gender': {'claims': [claim]}},
+            {'s': {'text': claim['passage'], 'evidence_kind': 'search_excerpt'}}, proposal), {})

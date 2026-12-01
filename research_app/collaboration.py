@@ -92,6 +92,11 @@ class CaseStore:
             case['publications'] = conn.execute('SELECT * FROM research_case_publications WHERE case_id=%s ORDER BY revision DESC', [case_id]).fetchall()
             return case
 
+    def latest_publication(self, case_id):
+        with read_connection() as conn:
+            return conn.execute('SELECT revision,status FROM research_case_publications WHERE case_id=%s ORDER BY revision DESC LIMIT 1',
+                                [case_id]).fetchone()
+
     def _saved_investigation(self, investigation_id):
         from research_app.hosted_session import open_hosted_session, scoped_session_id
         with read_connection() as conn:

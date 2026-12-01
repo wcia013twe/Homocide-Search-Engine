@@ -37,8 +37,20 @@ def open_hosted_session(session_id: str, *, read_only=False, report_stage=None, 
             store = SearchAuditStore.from_environment()
             from research_app.providers import search_web
             from research_app.usage_store import begin_call, finish_call
-            def usage(kind, provider):
-                call_id = begin_call(investigation_id, kind, provider)
+            from time import monotonic
+            started = monotonic()
+            phase = ['research']
+            def stage(name):
+                phase[0] = name
+                if report_stage:
+                    report_stage(name)
+            def usage(kind, provider, request=None):
+                from research_app.usage_store import check_allowance, ResearchAllowanceReached
+                reserve = 20 if phase[0] == 'final_coding' else 120
+                if monotonic() - started + 100 + reserve > 600:
+                    raise ResearchAllowanceReached('Research time allowance reached. Review saved findings before continuing.')
+                reservation = check_allowance(investigation_id, kind, request, final_coding=phase[0] == 'final_coding')
+                call_id = begin_call(investigation_id, kind, provider, reservation)
                 return lambda **kwargs: finish_call(call_id, **kwargs)
             def search(provider, query):
                 complete = usage('search', provider)
@@ -55,7 +67,7 @@ def open_hosted_session(session_id: str, *, read_only=False, report_stage=None, 
                 extract_claims=DatabricksClaimExtractor(model.endpoint, fields, usage=recorder),
                 decide_claims=DatabricksChatFieldDecisions(model.endpoint, usage=recorder), record_profile=store.record_profile,
                 coding_pass=DatabricksCodingPass(model.endpoint, usage=recorder),
-                report_stage=report_stage,
+                report_stage=stage,
                 required_fields=fields)
         finally:
             if locked:

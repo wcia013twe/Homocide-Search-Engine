@@ -62,6 +62,22 @@ def render_live(task, case_id=None):
             st.caption('The investigation owner can submit this decision. You can inspect the saved findings below.')
     elif task['status'] == 'finished':
         st.success('Research pass finished. Review the combined findings in the case Review tab before approving the case.')
+        if case_id:
+            from research_app.cases import _start_investigation
+            st.button('Continue research', key='continue_' + task['id'], on_click=_start_investigation,
+                      args=({'id': case_id, 'title': task['query']},),
+                      help='Choose a focused follow-up search and add its investigation to this case.')
+    new_sources = len(state.get('new_source_ids', []))
+    gaps = state.get('gaps', [])
+    if 'gaps' in state:
+        st.caption(f"Last validated search: {new_sources} new source captures · {len(gaps)} unresolved fields · "
+                   f"{state.get('search_count', 0)} searches")
+    else:
+        st.caption(f"{len(state.get('sources', {}))} source captures collected · Initial fact validation pending")
+    st.caption('Routine research allowance: 10 minutes, up to 7 searches and 24 model calls. '
+               'Model cost is unknown unless endpoint prices are configured.')
+    if state.get('extraction_issues'):
+        st.caption(f"{len(state['extraction_issues'])} candidate quotations could not be verified after correction and were excluded.")
     if state.get('stop_reason') and task['status'] not in ('running', 'queued'):
         st.write(state['stop_reason'])
     st.subheader('Findings so far')

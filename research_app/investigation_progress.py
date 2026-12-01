@@ -9,6 +9,7 @@ STAGES = {
     'start': 'Starting investigation', 'resume': 'Resuming investigation',
     'finalize': 'Completing investigation', 'validate_seed': 'Preparing search',
     'discover': 'Searching for sources', 'inspect_results': 'Assessing search results',
+    'collect_documents': 'Collecting source text', 'collect_and_extract': 'Extracting supported facts',
     'fill_profile': 'Collecting and coding evidence', 'collecting_sources': 'Collecting source text',
     'extracting_claims': 'Extracting facts from sources', 'validating_claims': 'Checking facts against source passages',
     'review_next': 'Preparing search review', 'prepare_coding': 'AI coding evidence',
@@ -58,6 +59,8 @@ def render_activity(task, compact=False):
         text = submitted_text(task)
         if text:
             st.caption(text)
+        if task.get('worker_seconds') is not None:
+            st.caption('Worker time: ' + duration(task['worker_seconds']))
         if task.get('heartbeat_at'):
             updated = task['heartbeat_at'].astimezone(ZoneInfo('America/New_York'))
             st.caption('Last worker update: ' + updated.strftime('%b %d at %I:%M:%S %p %Z'))

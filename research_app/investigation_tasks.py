@@ -99,6 +99,7 @@ def setup():
         conn.execute(Path(__file__).resolve().parents[1].joinpath('sql/postgres/003_worker.sql').read_text())
         conn.execute(Path(__file__).resolve().parents[1].joinpath('sql/postgres/005_usage.sql').read_text())
         conn.execute(Path(__file__).resolve().parents[1].joinpath('sql/postgres/006_model_prices.sql').read_text())
+        conn.execute(Path(__file__).resolve().parents[1].joinpath('sql/postgres/009_usage_reservations.sql').read_text())
 
 
 def submit(task, target_case=None):

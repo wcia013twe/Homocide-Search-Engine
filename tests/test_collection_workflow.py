@@ -21,6 +21,7 @@ class CollectionWorkflowTests(unittest.TestCase):
             return [dict(claim_id='age', subject_id='victim_1', field='age', value=47,
                          source_id=next(iter(sources)), passage='Age 47.')]
         return search, triage, dict(extract_claims=extract,
+            collect_sources=partial(collect_sources, fetch=lambda url: {'text': 'Age 47.'}),
             decide_claims=lambda *args: {'answers': {'age': answer()}}, required_fields=('age', 'race'))
 
     def test_ai_coding_finishes_with_unresolved_fields_and_retains_evidence(self):
@@ -90,7 +91,7 @@ class CollectionWorkflowTests(unittest.TestCase):
             sources = deepcopy(existing_sources)
             key = 'first' if not sources else 'second'
             sources[key] = source_record(key, url='https://example.invalid/' + key,
-                text='Age 47.' if key == 'first' else 'Age 48.')
+                text='Age 47.' if key == 'first' else 'Age 48.', evidence_kind='source_text')
             return sources
         decide = Mock(side_effect=lambda seed, claims, sources, profile:
             {'answers': {c['claim_id']: answer() for c in claims}, 'request': {'large': 'exchange'}, 'response': {}})
@@ -133,6 +134,23 @@ class CollectionWorkflowTests(unittest.TestCase):
                 result = session.start('empty', 'researcher', 'seed')
                 self.assertEqual(result['status'], 'no_evidence')
                 extract.assert_not_called()
+
+    def test_validation_retry_does_not_repeat_extraction_or_search(self):
+        search, triage, options = self.services()
+        extract = Mock(wraps=options['extract_claims'])
+        options['extract_claims'] = extract
+        options['decide_claims'] = Mock(side_effect=[TimeoutError('validation timeout'),
+                                                   {'answers': {'age': answer()}}])
+        with tempfile.TemporaryDirectory() as directory:
+            with open_session(directory, triage, search, max_searches=1, **options) as session:
+                with self.assertRaises(TimeoutError):
+                    session.start('retry', 'alice', 'seed', automatic_searches=True)
+                self.assertEqual(session.inspect('retry', 'alice').next, ('fill_profile',))
+            with open_session(directory, triage, search, max_searches=1, **options) as session:
+                result = session.retry('retry', 'alice', 'seed')
+                self.assertEqual(result['status'], 'ready_for_case_review')
+        search.assert_called_once()
+        extract.assert_called_once()
 
     def test_legacy_checkpoint_handoff_is_guarded_and_makes_no_service_calls(self):
         from langgraph.checkpoint.sqlite import SqliteSaver

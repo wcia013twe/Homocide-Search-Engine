@@ -5,12 +5,12 @@ from research_app.research_triage import NextQuery
 
 
 class CollectionPlanningTests(unittest.TestCase):
-    def test_filled_profile_still_proposes_case_collection(self):
+    def test_no_generic_queries_are_manufactured(self):
         result = plan_collection('Case name', {'one': {'text': 'Some facts', 'result_rank': 1}},
                                  {}, [], [{'query': 'Case name'}])
         self.assertFalse(result['collection_review_recommended'])
         self.assertEqual(result['new_source_ids'], ['one'])
-        self.assertTrue(result['next_queries'])
+        self.assertEqual(result['next_queries'], [])
         for proposal in result['next_queries']:
             NextQuery.model_validate(proposal)
             self.assertEqual(proposal['target_gap'], 'case_collection')
@@ -38,7 +38,7 @@ class CollectionPlanningTests(unittest.TestCase):
                                  [dict(field='incident_date', reason='conflicting')],
                                  [{'query': 'Case'}], model, [1])
         self.assertEqual(result['next_queries'][0], model[0])
-        self.assertTrue(any(p['target_gap'] == 'incident_date' for p in result['next_queries']))
+        self.assertEqual(result['next_queries'], model)
 
     def test_empty_results_do_not_generate_invalid_proposals(self):
         result = plan_collection('Case', {}, {}, [], [{'query': 'Case'}], result_ranks=[])
