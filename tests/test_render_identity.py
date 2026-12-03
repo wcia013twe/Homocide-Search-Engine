@@ -26,7 +26,7 @@ class RenderIdentityTest(TestCase):
         self.streamlit.user = SimpleNamespace(is_logged_in=False)
         with self.assertRaises(SessionStopped):
             render_identity.researcher_identity()
-        self.streamlit.button.assert_called_once_with("Sign in", on_click=self.streamlit.login)
+        self.streamlit.button.assert_called_once_with("Sign in with Google", on_click=self.streamlit.login)
 
     def test_verified_subject_keeps_existing_actor(self):
         self.streamlit.user = Claims(sub="approved-id", email="researcher@example.com", email_verified=True)

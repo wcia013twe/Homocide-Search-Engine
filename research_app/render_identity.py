@@ -5,7 +5,7 @@ import streamlit as st
 def researcher_identity():
     if not getattr(st.user, "is_logged_in", False):
         st.title("Homicide Research")
-        st.button("Sign in", on_click=st.login)
+        st.button("Sign in with Google", on_click=st.login)
         st.stop()
 
     subject = st.user.get("sub")
