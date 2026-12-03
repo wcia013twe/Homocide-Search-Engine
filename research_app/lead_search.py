@@ -53,12 +53,6 @@ def _reset_page():
     st.session_state.lead_page = 1
 
 
-def _refresh():
-    for read in (_available_scopes, _county_totals, _lead_page):
-        read.clear()
-    _reset_page()
-
-
 def _county_name(feature):
     # Use the same county-equivalent labels as the publisher, including parishes and cities.
     record = counties().get(feature["id"])
@@ -121,7 +115,6 @@ def render(workspace, save):
     if not investigation_tasks.database_configured():
         st.info("Connect shared case storage to view published leads.")
         return
-    st.button("Refresh leads", on_click=_refresh)
     scopes = _available_scopes()
     if not scopes:
         st.info("No leads have been published.")
@@ -174,14 +167,18 @@ def render(workspace, save):
             st.info("No matching leads.")
 
     name_col, query_col = st.columns([1, 2.5])
-    name_col.text_input("Selected victim", value=active["Victim"] if active else "",
-                        placeholder="Select a row", disabled=True)
+    if active and active["case_id"]:
+        name_col.caption("Selected victim")
+        name_col.button(active["Victim"], type="tertiary", icon=":material/arrow_forward:",
+                        icon_position="right", help="Open linked case", key="open_lead_case",
+                        on_click=open_case, args=(active["case_id"],))
+    else:
+        name_col.text_input("Selected victim", value=active["Victim"] if active else "",
+                            placeholder="Select a row", disabled=True)
     with query_col:
         if not active:
             st.text_input("Search for evidence", placeholder="Select a lead above.", disabled=True)
             return
-        if active["case_id"]:
-            st.button("Open case", on_click=open_case, args=(active["case_id"],))
         query_key = "lead_query_text_" + active["Lead"]
         if error := st.session_state.pop("lead_search_error", None):
             st.error(error)

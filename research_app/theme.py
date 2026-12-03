@@ -41,7 +41,8 @@ def apply_theme():
     h1, h2, h3 { overflow-wrap: anywhere; }
     a { text-underline-offset: .2em; }
     :is([class*="st-key-back_investigations_"],
-        [class*="st-key-refresh_investigation_"], [class*="st-key-continue_"]) button {
+        [class*="st-key-refresh_investigation_"], [class*="st-key-continue_"],
+        .st-key-open_lead_case) button {
       color: var(--st-primary-color, #16756b);
       text-decoration: underline;
       text-underline-offset: .2em;

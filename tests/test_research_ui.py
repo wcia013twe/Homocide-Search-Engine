@@ -47,6 +47,7 @@ class ResearchUITests(unittest.TestCase):
         self.assertFalse(self.app.tabs)
         self.assertEqual(self.app.title[0].value, "Search")
         self.assertTrue(self.app.dataframe)
+        self.assertNotIn("Refresh leads", [button.label for button in self.app.button])
         self.assertNotIn('search_live_query', [field.key for field in self.app.text_area])
 
     def test_county_map_and_dropdown_filter_same_queue(self):
@@ -73,8 +74,6 @@ class ResearchUITests(unittest.TestCase):
         selected = states.widgets.add(id=self.app.dataframe[0].proto.id)
         selected.string_value = '{"selection":{"rows":[0],"columns":[],"cells":[]}}'
         self.app._run(states)
-        self.assertEqual(next(field.value for field in self.app.text_input if field.label == "Selected victim"),
-                         "Test Victim")
 
     def test_lead_pagination_uses_county_totals_and_resets_on_filter_change(self):
         self.totals.return_value[0]["total"] = 51
@@ -86,6 +85,8 @@ class ResearchUITests(unittest.TestCase):
 
     def test_lead_query_starts_investigation_and_opens_linked_case(self):
         self.select_first_lead()
+        self.assertEqual(next(field.value for field in self.app.text_input if field.label == "Selected victim"),
+                         "Test Victim")
         with patch("research_app.lead_search.investigation_tasks.submit", return_value="linked-case") as submit, \
              patch("research_app.cases.render"):
             self.app.text_input(key="lead_query_text_test-1").set_value("Find public records")
@@ -101,8 +102,10 @@ class ResearchUITests(unittest.TestCase):
         self.leads.return_value[0].update(Status="Completed", case_id="existing")
         self.app.run()
         self.select_first_lead()
+        self.assertEqual(self.app.button(key="open_lead_case").label, "Test Victim")
+        self.assertFalse(self.app.text_input(key="lead_query_text_test-1").disabled)
         with patch("research_app.cases.render"), patch("research_app.lead_search.investigation_tasks.submit") as submit:
-            next(button for button in self.app.button if button.label == "Open case").click().run()
+            self.app.button(key="open_lead_case").click().run()
         submit.assert_not_called()
         self.assertEqual(self.app.session_state["case_to_open"], "existing")
 
