@@ -9,7 +9,7 @@ from psycopg.types.json import Jsonb
 
 from research_app.investigation_tasks import connection, read_connection
 from research_app.repository import ConflictError
-from research_app.gold_fields import GOLD_FIELDS, CODEBOOK_VERSION
+from research_app.gold_fields import GOLD_FIELDS, CODEBOOK_VERSION, EXCERPT_REQUIRED_FIELDS
 from research_app.coding_review import apply_coding_review
 from research_app.evidence_groups import case_evidence
 
@@ -234,7 +234,8 @@ class CaseStore:
             target['claims'] = list({c['claim_id']: c for c in target.get('claims', []) + selected}.values())
             validated = apply_coding_review({field: target}, sources,
                 {'reason': reason.strip(), 'codebook_version': CODEBOOK_VERSION,
-                 'fields': {field: proposed}}, (field,))['coded_fields'][field]
+                 'fields': {field: proposed}}, (field,),
+                excerpt_required_fields=EXCERPT_REQUIRED_FIELDS)['coded_fields'][field]
             from research_app.evidence_registry import reassign_claim
             revised_assignments = []
             for claim in selected:
@@ -282,7 +283,7 @@ class CaseStore:
                 same = all(previous.get(key) == proposed[key] for key in ('value', 'status')) and all(
                     set(previous.get(key, previous.get('evidence', []) if key == 'source_ids' else [])) == set(proposed[key])
                     for key in ('claim_ids', 'source_ids'))
-                fields[name] = {**proposed, 'reason': previous['reason'] if same else reason.strip(),
+                fields[name] = {**proposed, 'reason': (previous.get('reason') if same else None) or reason.strip(),
                                 'codebook_version': CODEBOOK_VERSION}
             # Keep the current revision when reopening and approving unchanged choices.
             changed = any(any(case['fields'].get(name, {}).get(key) != value for key, value in field.items())
@@ -308,7 +309,8 @@ class CaseStore:
         validated = apply_coding_review(profile, sources,
             {'reason': reason.strip(), 'codebook_version': CODEBOOK_VERSION,
              'fields': {key: {**value, 'source_ids': value.get('source_ids', value.get('evidence', []))}
-                        for key, value in review_fields.items()}}, tuple(review_fields))
+                        for key, value in review_fields.items()}}, tuple(review_fields),
+            excerpt_required_fields=EXCERPT_REQUIRED_FIELDS, allow_unreferenced_uncertainty=True)
         payload = {'fields': validated['coded_fields'], 'gold_key': case['gold_key'], 'reason': reason.strip(),
                    'investigations': links, 'evidence_fields': projected, 'sources': sources,
                    'codebook_version': CODEBOOK_VERSION, 'snapshot_version': 2}

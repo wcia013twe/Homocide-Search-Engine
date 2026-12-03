@@ -158,7 +158,8 @@ def prepare_coding_review(profile, sources, required_fields=()):
     return {"fields": fields, "source_hierarchy": dict(SOURCE_HIERARCHY)}
 
 
-def apply_coding_review(profile, sources, decision, required_fields=()):
+def apply_coding_review(profile, sources, decision, required_fields=(), *,
+                        excerpt_required_fields=(), allow_unreferenced_uncertainty=False):
     """Validate a complete review; retain every original competing source assertion."""
     if not isinstance(decision, dict) or not isinstance(decision.get("reason"), str) or not decision["reason"].strip():
         raise ValueError("Coding review requires a reason.")
@@ -193,12 +194,18 @@ def apply_coding_review(profile, sources, decision, required_fields=()):
             if value is None or not claim_ids or any(not equivalent(claim_value(available[i]), value)
                     and not equivalent(available[i]['value'], value) for i in claim_ids):
                 raise ValueError("Reported values require matching supporting claims.")
+            if name in excerpt_required_fields and not any(
+                    (available[i].get("passage") or "").strip() for i in claim_ids):
+                raise ValueError(f"{name} requires a quoted excerpt from a selected supporting source.")
         elif value is not None:
             raise ValueError("Missing or unclear decisions must have a null value.")
-        if status == "Not Reported" and (claims or not source_ids):
-            raise ValueError("Not Reported requires checked sources and no supported field claims.")
-        if status == "Unclear" and not (claim_ids or source_ids):
-            raise ValueError("Unclear decisions require evidence references.")
+        if status == "Not Reported" and claims:
+            raise ValueError("Not Reported cannot be used for a field with supporting claims.")
+        if not allow_unreferenced_uncertainty:
+            if status == "Not Reported" and not source_ids:
+                raise ValueError("Not Reported requires checked sources.")
+            if status == "Unclear" and not (claim_ids or source_ids):
+                raise ValueError("Unclear decisions require evidence references.")
         coded[name] = {"value": deepcopy(value), "status": status,
                        "claim_ids": list(claim_ids), "source_ids": list(source_ids),
                        "reason": reason.strip(), "claims": deepcopy(claims),

@@ -117,6 +117,25 @@ with st.form('review'):
         self.assertEqual(saved['source_ids'], ['run:src'])
         self.assertEqual(saved['value'], '47')
 
+    def test_review_preserves_saved_checked_sources_without_a_picker(self):
+        app = AppTest.from_string('''
+import streamlit as st
+from research_app.evidence_view import _review_choice
+with st.form('review'):
+    age = _review_choice('Victim Age', [], {'status': 'Not Reported', 'source_ids': ['s']}, 'case', st.container())
+    date = _review_choice('Date Of Death', [], None, 'case', st.container())
+    if st.form_submit_button('Save'):
+        st.session_state['choices'] = (age, date)
+''').run()
+        app.radio(key='case:choice:Victim Age').set_value(0)
+        app.radio(key='case:choice:Date Of Death').set_value(0)
+        self.assertFalse(app.multiselect)
+        app.button[0].click().run()
+        self.assertFalse(app.exception)
+        age, date = app.session_state['choices']
+        self.assertEqual(age['source_ids'], ['s'])
+        self.assertEqual(date['source_ids'], [])
+
     def test_published_view_uses_immutable_evidence_snapshot(self):
         receipt = {'case_id': 'case', 'revision': 1, 'snapshot': {
             'evidence_fields': {'Victim Age': {'value': '47', 'status': 'Reported', 'claims': [

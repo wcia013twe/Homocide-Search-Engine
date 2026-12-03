@@ -188,12 +188,7 @@ def _review(store, case, fields, sources, latest):
         st.info('No saved sources yet. Review becomes available when an investigation saves evidence.')
         return
     key = f"case_review_{case['id']}_{case['revision']}"
-    saved_sources = list(dict.fromkeys(source_id for field in case['fields'].values()
-                                     for source_id in field.get('source_ids', field.get('evidence', [])) if source_id in sources))
     with st.form(key):
-        checked = st.multiselect('Checked sources', list(sources), default=saved_sources,
-            format_func=lambda source_id: (sources[source_id].get('title') or sources[source_id].get('url') or 'Saved source') + ' · ' + source_id,
-            help='Used for fields marked Not Reported or Unclear when they have no selected claims.')
         decisions = render_fields(fields, sources, mode='review', key=key, decisions=case['fields'])
         reason = st.text_area('Review reason', key=key + ':reason',
                               help='Explain the evidence review and any conflict resolution.')
@@ -203,9 +198,6 @@ def _review(store, case, fields, sources, latest):
         if missing:
             st.warning('Choose a value or evidence status for: ' + ', '.join(missing))
         else:
-            for choice in decisions.values():
-                if choice['status'] != 'Reported':
-                    choice['source_ids'] = checked or choice['source_ids']
             revision = store.review_and_approve(case['id'], case['revision'], decisions, reason)
             if latest and latest['revision'] == revision and latest['status'] == 'published':
                 st.session_state['workspace_notice'] = 'Case review is already approved.'

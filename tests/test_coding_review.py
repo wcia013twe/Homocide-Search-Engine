@@ -49,6 +49,23 @@ class CodingReviewTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             apply_coding_review(self.profile, self.sources, self.decision, ('race',))
 
+    def test_excerpt_requirement_uses_selected_claims_only(self):
+        self.profile['age']['claims'][0]['passage'] = 'Age 47.'
+        with self.assertRaisesRegex(ValueError, 'age requires a quoted excerpt'):
+            apply_coding_review(self.profile, self.sources, self.decision, excerpt_required_fields={'age'})
+        self.profile['age']['claims'][1]['passage'] = 'Age 48.'
+        result = apply_coding_review(self.profile, self.sources, self.decision, excerpt_required_fields={'age'})
+        self.assertEqual(result['coded_fields']['age']['claim_ids'], ['b'])
+
+    def test_case_review_allows_uncertainty_without_checked_sources(self):
+        decision = {'reason': 'Reviewed available evidence', 'fields': {
+            'age': {'status': 'Unclear', 'value': None, 'reason': 'Conflicting values.'},
+            'race': {'status': 'Not Reported', 'value': None, 'reason': 'No finding.'}}}
+        result = apply_coding_review(self.profile, self.sources, decision, ('race',),
+                                     allow_unreferenced_uncertainty=True)
+        self.assertEqual(result['coded_fields']['race']['source_ids'], [])
+        self.assertEqual(result['unresolved_fields'], ['age'])
+
     def test_subject_field_satisfies_legacy_required_name(self):
         profile = {'victim_1.age': self.profile['age']}
         prepared = prepare_coding_review(profile, self.sources, ('age',))

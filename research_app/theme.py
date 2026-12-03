@@ -15,6 +15,14 @@ def apply_theme():
     h1, h2, h3 { overflow-wrap: anywhere; }
     a { text-underline-offset: .2em; }
     [data-testid="stMarkdownContainer"] > p { max-width: 75ch; }
+    [class*="st-key-review-sources-"] :is(p, a, pre) {
+      font-size: 0.875rem;
+      line-height: 1.35;
+    }
+    [class*="st-key-review-sources-"] [data-testid="stExpanderDetails"] [data-testid="stVerticalBlock"] {
+      gap: 0.4rem;
+    }
+    [class*="st-key-review-sources-"] hr { margin: 0.25rem 0 0.85rem; }
     [data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p,
     [data-testid="stSidebar"] [data-testid="stCaptionContainer"] p { color: #586671 !important; }
     [data-testid="stCaptionContainer"] { opacity: 1 !important; }

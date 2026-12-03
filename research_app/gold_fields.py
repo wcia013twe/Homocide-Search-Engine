@@ -2,6 +2,8 @@
 
 GOLD_FIELDS = ('Date Of Incident', 'Date Of Death', 'Victim Name_First', 'Victim Name_Last', 'Victim Gender', 'Victim Age', 'Victim Race', 'Victim Ethnicity', 'Offender Name_First', 'Offender Name_Last', 'Offender Gender', 'Offender Age', 'Offender Race', 'Offender Ethnicity', 'Incident Information_Location', 'NatureOfDeath', 'Incident Information_Choice', 'If a Firearm Was Used, Who Owned It?', 'If Offender Died By Suicide, What Weapon method Was Used?', 'case_id')
 CODEBOOK_VERSION = "gold-reported-text-v1"
+# Opt in by canonical field name once the codebook requires a quoted excerpt.
+EXCERPT_REQUIRED_FIELDS = frozenset()
 
 
 def gold_field(name):
