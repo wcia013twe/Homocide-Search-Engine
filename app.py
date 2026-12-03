@@ -1,4 +1,4 @@
-"""Databricks Apps entrypoint for the UI-first research workspace."""
+"""Streamlit entrypoint for the research workspace."""
 import os
 import uuid
 from pathlib import Path
@@ -14,23 +14,26 @@ apply_theme()
 
 
 def user_identity():
-    """Trust the header only when hosted behind the Databricks Apps proxy."""
+    """Resolve the signed-in researcher for the current host."""
+    if os.environ.get("RENDER") == "true":
+        from research_app.render_identity import researcher_identity
+        return researcher_identity()
     if os.environ.get("HR_REQUIRE_PROXY_IDENTITY", "false").lower() == "true":
         headers = st.context.headers
         identity = headers.get("X-Forwarded-User") or headers.get("X-Forwarded-Email")
         if not identity:
             st.error("Your workspace identity could not be verified. Open this app through Databricks and sign in again.")
             st.stop()
-        return identity
+        return identity, headers.get("X-Forwarded-Email") or identity
     if "local_identity" not in st.session_state:
         st.session_state.local_identity = "local-" + str(uuid.uuid4())
-    return st.session_state.local_identity
+    return st.session_state.local_identity, st.session_state.local_identity
 
 
-identity = user_identity()
+identity, email = user_identity()
 repo = Repository(Path(os.environ.get("HR_DATA_DIR", "/tmp/homicide-research")) / "workspaces.sqlite3", identity)
 st.session_state["research_user"] = identity
-st.session_state["research_email"] = (st.context.headers.get("X-Forwarded-Email") or identity) if os.environ.get("HR_REQUIRE_PROXY_IDENTITY", "false").lower() == "true" else identity
+st.session_state["research_email"] = email
 if st.session_state.get("workspace_owner") != identity:
     st.session_state.workspace, st.session_state.revision = repo.load()
     st.session_state.workspace_owner = identity

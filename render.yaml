@@ -1,0 +1,38 @@
+services:
+  - type: web
+    name: homicide-research
+    runtime: python
+    plan: free
+    autoDeployTrigger: "off"
+    buildCommand: pip install -r requirements.txt 'Authlib>=1.3.2,<2'
+    startCommand: bash hosting/start_render.sh
+    healthCheckPath: /_stcore/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.12"
+      - key: DATABRICKS_AUTH_TYPE
+        value: oauth-m2m
+      - key: DATABRICKS_HOST
+        sync: false
+      - key: DATABRICKS_CLIENT_ID
+        sync: false
+      - key: DATABRICKS_CLIENT_SECRET
+        sync: false
+      - key: HR_LAKEBASE_ENDPOINT
+        value: projects/homicide-research/branches/production/endpoints/primary
+      - key: PGHOST
+        sync: false
+      - key: PGDATABASE
+        value: databricks_postgres
+      - key: PGUSER
+        sync: false
+      - key: HR_RESEARCH_WORKER_JOB_ID
+        value: "300552957075555"
+      - key: HR_ISSUE_REPORTER_JOB_ID
+        value: "642645536665544"
+      - key: HR_RESEARCH_MODEL_ENDPOINT
+        value: databricks-gpt-oss-20b
+      - key: HR_SEARCH_AUDIT_WAREHOUSE_ID
+        value: a5e11b7fe2c6dbbc
+      - key: HR_SEARCH_AUDIT_VOLUME
+        value: /Volumes/homicide_research/research/sources_documents
