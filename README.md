@@ -25,6 +25,17 @@ For an isolated local Postgres workflow, see `scripts/local_workflow.py`; that l
 
 ## Deploy from main
 
+Use the committed revision as the release artifact. The same `--ref` can be used for each target.
+
+```sh
+python scripts/release.py github
+python scripts/release.py render
+python scripts/release.py databricks-worker --workspace-root "$DATABRICKS_RELEASE_ROOT"
+python scripts/release.py databricks --workspace-root "$DATABRICKS_RELEASE_ROOT"
+```
+
+GitHub uses the current Git login. Render uses the Render CLI login, deploys the exact commit, and checks the service health endpoint. Databricks uses the `pc` profile and the app's existing resource bindings. Set `DATABRICKS_RELEASE_ROOT` to the workspace folder that holds versioned releases. Apply any database migrations before activating a release that requires them.
+
 Use a clean, verified `main` checkout. Check for newer workspace edits before synchronizing; recover any outstanding changes into Git first. For a coordinated app/worker release, upload to a new versioned workspace directory and verify its file hashes before activation. Point both the research job's `spark_python_task.python_file` and its environment's requirements dependency at that directory, then deploy the app snapshot from the same directory. Keep the previous job settings for rollback if the app deployment fails; do not overwrite source files underneath running workers.
 
 ```sh

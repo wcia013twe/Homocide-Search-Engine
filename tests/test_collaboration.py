@@ -35,6 +35,8 @@ class CollaborationDatabaseTests(unittest.TestCase):
         self.addCleanup(env.stop)
         self.addCleanup(self.drop_schema)
         setup()
+        from research_app.investigation_tasks import setup as setup_tasks
+        setup_tasks()
         self.alice, self.bob = CaseStore('alice'), CaseStore('bob')
         self.task = {'id': 'run-a', 'actor': 'alice', 'query': 'Example case'}
         self.state = {'profile': {'agency': {'value': 'Example agency'}, 'case_number': {'value': '123'}},
@@ -62,6 +64,65 @@ class CollaborationDatabaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.bob.contribute(self.case_id, saved['revision'], 'Victim Age', '47', 'Reported', ['other:source'], 'Wrong evidence')
 
+    def test_rename_preserves_review_revision_and_rejects_stale_title(self):
+        before = self.alice.get(self.case_id)
+        self.bob.rename(self.case_id, before['title'], '  Updated case title  ')
+        after = self.alice.get(self.case_id)
+        self.assertEqual(after['title'], 'Updated case title')
+        self.assertEqual(after['revision'], before['revision'])
+        self.assertEqual(after['history'], before['history'])
+        with self.assertRaises(ConflictError):
+            self.alice.rename(self.case_id, before['title'], 'Stale title')
+        with self.assertRaises(ValueError):
+            self.alice.rename(self.case_id, after['title'], ' ')
+
+        from test_collaboration_ui import click_case_row
+        app = self.case_app()
+        click_case_row(app, 0)
+        app.button(key='edit_case_title').click().run()
+        self.assertFalse(app.title)
+        next(field for field in app.text_input if field.label == 'Case title').set_value('Title edited in UI')
+        next(button for button in app.button if button.label == 'Save title').click().run()
+        self.assertFalse(app.exception)
+        self.assertEqual(app.title[0].value, 'Title edited in UI')
+        self.assertEqual(self.alice.get(self.case_id)['title'], 'Title edited in UI')
+
+    @patch('research_app.investigation_tasks.dispatch')
+    @patch('research_app.usage_store.settings', return_value={'model_endpoint': 'test', 'search_provider': 'test'})
+    def test_lead_submissions_share_one_case_and_retries_do_not_repeat_jobs(self, settings, dispatch):
+        from research_app.investigation_tasks import connection, submit
+        with connection() as conn:
+            conn.execute("INSERT INTO research_leads VALUES ('lead-1','Test Victim','TX','Test',2021)")
+            self.assertEqual(conn.execute('SELECT status FROM research_lead_queue').fetchone()['status'], 'Not Started')
+        tasks = [{**self.task, 'id': str(uuid4())} for _ in range(2)]
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            case_ids = list(executor.map(lambda task: submit(task, lead_id='lead-1'), tasks))
+        self.assertEqual(case_ids[0], case_ids[1])
+        self.assertEqual(submit(tasks[0], lead_id='lead-1'), case_ids[0])
+        self.assertEqual(dispatch.call_count, 2)
+        with connection() as conn:
+            self.assertEqual(conn.execute('SELECT status FROM research_lead_queue').fetchone()['status'], 'In Review')
+            self.assertEqual(conn.execute('SELECT count(*) AS n FROM investigation_commands').fetchone()['n'], 2)
+        listed = {case['id']: case for case in self.alice.list_cases()}
+        lead_case = listed[case_ids[0]]
+        self.assertEqual((lead_case['title'], lead_case['lead_state'], lead_case['lead_county'],
+                          lead_case['lead_year']), ('Test Victim', 'TX', 'Test', 2021))
+        self.assertIsNone(listed[self.case_id]['lead_state'])
+        with connection() as conn:
+            conn.execute("UPDATE research_leads SET county='Changed',year=2022 WHERE lead_id='lead-1'")
+
+        case = next(case for case in self.alice.list_cases() if case['id'] == case_ids[0])
+        self.assertEqual((case['lead_county'], case['lead_year']), ('Changed', 2022))
+
+        with connection() as conn:
+            conn.execute("INSERT INTO research_leads VALUES ('lead-2','Other Victim','TX','Test',2021)")
+        with patch('research_app.collaboration.CaseStore._event', side_effect=RuntimeError('failure')):
+            with self.assertRaises(RuntimeError):
+                submit({**self.task, 'id': 'rollback'}, lead_id='lead-2')
+        with connection() as conn:
+            self.assertIsNone(conn.execute("SELECT id FROM investigation_tasks WHERE id='rollback'").fetchone())
+            self.assertEqual(conn.execute("SELECT status FROM research_lead_queue WHERE lead_id='lead-2'").fetchone()['status'], 'Not Started')
+
     def test_exact_grouping_and_manual_confirmation(self):
         other = {**self.task, 'id': 'run-b', 'actor': 'bob'}
         self.assertEqual(self.bob.link_snapshot(other, self.state), self.case_id)
@@ -88,6 +149,10 @@ class CollaborationDatabaseTests(unittest.TestCase):
             self.assertCountEqual(executor.map(edit, ['alice', 'bob']), ['saved', 'conflict'])
 
     def test_approval_pins_revision_and_publish_retries(self):
+        from research_app.investigation_tasks import connection
+        with connection() as conn:
+            conn.execute("INSERT INTO research_leads VALUES ('lead-1','Test Victim','TX','Test',2021)")
+            conn.execute("UPDATE research_cases SET lead_id='lead-1' WHERE id=%s", [self.case_id])
         with self.assertRaises(ValueError):
             self.alice.approve(self.case_id, self.alice.get(self.case_id)['revision'], 'Incomplete')
         for field in GOLD_FIELDS:
@@ -98,11 +163,15 @@ class CollaborationDatabaseTests(unittest.TestCase):
                     claim_ids=['run-a:age-claim'] if field == 'Victim Age' else [])
         revision = self.alice.get(self.case_id)['revision']
         self.bob.approve(self.case_id, revision, 'Checked all fields')
+        with connection() as conn:
+            self.assertEqual(conn.execute('SELECT status FROM research_lead_queue').fetchone()['status'], 'Completed')
         self.bob.approve(self.case_id, revision, 'Duplicate click')
         case = self.alice.get(self.case_id)
         self.assertEqual(len(case['publications']), 1)
         self.assertEqual(len([h for h in case['history'] if h['action'] == 'approval']), 1)
         self.alice.contribute(self.case_id, revision, 'Victim Age', '47', 'Reported', ['run-a:source-a'], 'New draft', claim_ids=['run-a:age-claim'])
+        with connection() as conn:
+            self.assertEqual(conn.execute('SELECT status FROM research_lead_queue').fetchone()['status'], 'In Review')
         self.assertEqual(self.alice.publications()[0]['snapshot']['fields']['Victim Age']['value'], '47')
         # Real SQL tests above cover storage; the gold boundary is exercised separately.
         class UnavailableGold:
@@ -252,14 +321,32 @@ class CollaborationDatabaseTests(unittest.TestCase):
         with self.assertRaises(ConflictError):
             self.alice.review_and_approve(self.case_id, revision, self.decisions(), 'Stale review')
 
+    def test_review_selects_one_person_without_discarding_other_evidence(self):
+        self.state['profile']['victim_2.first_name'] = {'value': 'Other', 'claims': [
+            {'claim_id': 'other-name', 'subject_id': 'victim_2', 'value': 'Other',
+             'source_id': 'source-a', 'passage': 'Other person.'}]}
+        self.alice.link_snapshot(self.task, self.state)
+        case = self.alice.get(self.case_id)
+        choices = self.decisions()
+        choices['Victim Name_First'] = dict(value='Other', status='Reported',
+            claim_ids=['run-a:other-name'], source_ids=['run-a:source-a'])
+        with self.assertRaisesRegex(ValueError, 'multiple people'):
+            self.alice.review_and_approve(self.case_id, case['revision'], choices, 'Mixed people')
+        self.assertEqual(self.alice.get(self.case_id)['publications'], [])
+        choices['Victim Name_First'].update(value=None, status='Unclear', claim_ids=[])
+        self.alice.review_and_approve(self.case_id, case['revision'], choices, 'Selected victim one only')
+        saved = self.alice.get(self.case_id)
+        self.assertEqual(saved['fields']['Victim Age']['value'], '47')
+        self.assertIn('victim_2.first_name', saved['investigations'][0]['snapshot']['profile'])
+
     def test_reapproval_updates_the_published_dataset_record(self):
         from copy import deepcopy
         from psycopg import sql
-        from research_app.gold import GoldStore
+        from research_app.gold import GOLD_FIELDS as DATASET_FIELDS, GoldStore
         from test_dataset_publication import SqlConnection
         from research_app.investigation_tasks import connection
         with connection() as conn:
-            columns = sql.SQL(', ').join(sql.SQL('{} text').format(sql.Identifier(name)) for name in GOLD_FIELDS)
+            columns = sql.SQL(', ').join(sql.SQL('{} text').format(sql.Identifier(name)) for name in DATASET_FIELDS)
             conn.execute(sql.SQL('CREATE TABLE homicide_gold ({})').format(columns))
         with patch('research_app.gold.TABLE', 'homicide_gold'):
             gold = GoldStore()
@@ -297,11 +384,12 @@ class CollaborationDatabaseTests(unittest.TestCase):
 
     def case_app(self):
         from streamlit.testing.v1 import AppTest
-        from research_app.investigation_tasks import setup as setup_tasks
-        setup_tasks()
         app = AppTest.from_string('''
 import streamlit as st
-from research_app.cases import render
+from research_app.cases import case_listing, render
+if 'case_test_initialized' not in st.session_state:
+    case_listing.clear()
+    st.session_state['case_test_initialized'] = True
 st.session_state.setdefault('research_user', 'bob')
 render({}, lambda: None)
 ''', default_timeout=30).run()
@@ -315,17 +403,21 @@ render({}, lambda: None)
         self.bob.link_snapshot({'id': 'run-b', 'actor': 'bob', 'query': 'Age verification'}, state, self.case_id, 'Same case')
         app = self.case_app()
         self.assertEqual(len(app.tabs), 0)
-        app.button(key='open_case_' + self.case_id).click().run()
+        from test_collaboration_ui import click_case_row
+        click_case_row(app, 0)
         self.assertFalse(app.exception)
         self.assertEqual([tab.label for tab in app.tabs], ['Investigations', 'Review', 'Sources'])
         key = f"case_review_{self.case_id}_{self.alice.get(self.case_id)['revision']}:choice:Victim Age"
+        self.assertFalse(any(radio.key == key for radio in app.radio))
+        app.session_state['case_tabs_' + self.case_id] = 'Review'
+        app.run()
         self.assertIsNone(app.radio(key=key).value)
 
     def test_direct_review_route_ignores_library_filters_and_approved_case_stays_openable(self):
         revision = self.alice.get(self.case_id)['revision']
         approved = self.alice.review_and_approve(self.case_id, revision, self.decisions(), 'Reviewed')
         app = self.case_app()
-        self.assertTrue(any('color:#586671' in item.value for item in app.markdown))
+        self.assertEqual(app.dataframe[0].value['Status'].tolist(), ['In Review'])
         app.text_input[0].set_value('no matching case').run()
         app.session_state['case_to_open'] = self.case_id
         app.session_state['case_tab_to_open'] = 'Review'

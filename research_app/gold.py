@@ -1,29 +1,18 @@
 """Existing gold table adapter; approved case snapshots are the only write input."""
 import json
 
-from research_app.gold_fields import GOLD_FIELDS
+from research_app.gold_fields import GOLD_FIELDS as CASE_REVIEW_FIELDS, JURISDICTION_FIELDS
+from research_app.jurisdiction import LOCATION_STATE, STATES, YEAR_PATTERN
 from research_app.search_audit import SearchAuditStore
 
 TABLE = 'homicide_research.research.homicide_gold'
-STATES = {
-    'AL': 'Alabama', 'AK': 'Alaska', 'AZ': 'Arizona', 'AR': 'Arkansas',
-    'CA': 'California', 'CO': 'Colorado', 'CT': 'Connecticut', 'DE': 'Delaware',
-    'DC': 'District of Columbia', 'FL': 'Florida', 'GA': 'Georgia', 'HI': 'Hawaii',
-    'ID': 'Idaho', 'IL': 'Illinois', 'IN': 'Indiana', 'IA': 'Iowa', 'KS': 'Kansas',
-    'KY': 'Kentucky', 'LA': 'Louisiana', 'ME': 'Maine', 'MD': 'Maryland',
-    'MA': 'Massachusetts', 'MI': 'Michigan', 'MN': 'Minnesota', 'MS': 'Mississippi',
-    'MO': 'Missouri', 'MT': 'Montana', 'NE': 'Nebraska', 'NV': 'Nevada',
-    'NH': 'New Hampshire', 'NJ': 'New Jersey', 'NM': 'New Mexico', 'NY': 'New York',
-    'NC': 'North Carolina', 'ND': 'North Dakota', 'OH': 'Ohio', 'OK': 'Oklahoma',
-    'OR': 'Oregon', 'PA': 'Pennsylvania', 'RI': 'Rhode Island',
-    'SC': 'South Carolina', 'SD': 'South Dakota', 'TN': 'Tennessee', 'TX': 'Texas',
-    'UT': 'Utah', 'VT': 'Vermont', 'VA': 'Virginia', 'WA': 'Washington',
-    'WV': 'West Virginia', 'WI': 'Wisconsin', 'WY': 'Wyoming',
-}
-INCIDENT_YEAR = "regexp_extract(coalesce(`Date Of Incident`, ''), '(?<![0-9])([12][0-9]{3})(?![0-9])', 1)"
-LOCATION_STATE = (r'(?i)(?:^|[^a-z])(' + '|'.join(sorted(STATES.values(), key=len, reverse=True))
-                  + '|' + '|'.join(STATES)
-                  + r')(?:\s+\d{5}(?:-\d{4})?)?(?:,?\s+(?:USA|US|United States(?: of America)?))?\s*$')
+GOLD_FIELDS = tuple(field for field in CASE_REVIEW_FIELDS if field not in JURISDICTION_FIELDS)
+INCIDENT_YEAR = f"regexp_extract(coalesce(`Date Of Incident`, ''), '{YEAR_PATTERN}', 1)"
+
+
+def _snapshot_values(snapshot):
+    return [snapshot['gold_key'] if field == 'case_id' else snapshot['fields'][field]['value']
+            for field in GOLD_FIELDS]
 
 
 def _record_filters(state=None, year=None, query=''):
@@ -102,12 +91,12 @@ class GoldStore:
 
     def publish(self, snapshot, *, allow_existing=False, previous_snapshot=None):
         columns = ', '.join(f'`{field}`' for field in GOLD_FIELDS)
-        values = [snapshot['gold_key'] if field == 'case_id' else snapshot['fields'][field]['value'] for field in GOLD_FIELDS]
+        values = _snapshot_values(snapshot)
         previous_values = None
         if previous_snapshot:
             if previous_snapshot['gold_key'] != snapshot['gold_key']:
                 raise ValueError('Dataset updates must keep the same record ID.')
-            previous_values = [previous_snapshot['gold_key'] if field == 'case_id' else previous_snapshot['fields'][field]['value'] for field in GOLD_FIELDS]
+            previous_values = _snapshot_values(previous_snapshot)
         with self._connection() as conn:
             with conn.cursor() as cursor:
                 cursor.execute(f'DESCRIBE TABLE {TABLE}')

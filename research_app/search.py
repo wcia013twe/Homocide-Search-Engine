@@ -11,11 +11,18 @@ from research_app.hosted_session import scoped_session_id
 
 
 def render(workspace: dict, save):
+    st.title("New investigation")
     if st.session_state.get('investigation_case_id'):
         from research_app.cases import open_case
         st.caption('For case: ' + st.session_state['investigation_case_title'])
         st.button('← Back to case', on_click=open_case, args=(st.session_state['investigation_case_id'],))
-    st.title("Search")
+    else:
+        from research_app.cases import _back_to_library
+        st.button('← Case library', on_click=_back_to_library)
+    _investigation_form()
+
+
+def _investigation_form():
     st.caption("Start an investigation. Follow progress and review evidence inside its case.")
     configured = database_configured() and all(os.environ.get(name) for name in (
         "HR_SEARCH_AUDIT_VOLUME", "HR_SEARCH_AUDIT_WAREHOUSE_ID", "HR_RESEARCH_MODEL_ENDPOINT"))
@@ -25,9 +32,8 @@ def render(workspace: dict, save):
     cases_available = True
     if configured and not st.session_state.get('investigation_case_id'):
         try:
-            from research_app.collaboration import CaseStore
-            with st.spinner('Loading cases…', show_time=True):
-                cases = CaseStore(st.session_state['research_user']).list_cases()
+            from research_app.cases import case_listing
+            cases = case_listing(st.session_state['research_user'])
         except Exception as issue_exc:
             capture_error(issue_exc, "search.render")
             cases_available = False
@@ -41,6 +47,7 @@ def render(workspace: dict, save):
         st.text_area("Investigation query", placeholder="Person's name, location, and any known incident details",
                              height=100, key="search_live_query",
                              help="Include a state or incident year when known. Results need source review.")
+        st.caption('Research starts with a broad search and follows up on gaps in the evidence. When an allowance is reached, saved findings are available for case review.')
         st.form_submit_button("Submit investigation", type="primary", disabled=not configured or not cases_available,
                                          key="search_live_submit", on_click=_submit_investigation)
 
@@ -71,7 +78,8 @@ def _submit_investigation():
         st.session_state['workspace_error'] = 'Unable to submit investigation. Check backend configuration and logs.'
         return
     if case_id:
-        from research_app.cases import open_case
+        from research_app.cases import case_listing, open_case
+        case_listing.clear()
         st.session_state.pop('investigation_case_id', None)
         st.session_state.pop('investigation_case_title', None)
         st.session_state.pop('search_target_case', None)

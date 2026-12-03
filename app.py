@@ -1,11 +1,11 @@
-"""Databricks Apps entrypoint for the UI-first research workspace."""
+"""Streamlit entrypoint for the research workspace."""
 import os
 import uuid
 from pathlib import Path
 
 import streamlit as st
 
-from research_app import cases, dataset, guide, search, usage
+from research_app import cases, dataset, guide, lead_search, usage
 from research_app.repository import ConflictError, Repository
 from research_app.theme import apply_theme
 
@@ -14,26 +14,33 @@ apply_theme()
 
 
 def user_identity():
-    """Trust the header only when hosted behind the Databricks Apps proxy."""
+    """Resolve the signed-in researcher for the current host."""
+    if os.environ.get("RENDER") == "true":
+        from research_app.render_identity import researcher_identity
+        return researcher_identity()
     if os.environ.get("HR_REQUIRE_PROXY_IDENTITY", "false").lower() == "true":
         headers = st.context.headers
         identity = headers.get("X-Forwarded-User") or headers.get("X-Forwarded-Email")
         if not identity:
             st.error("Your workspace identity could not be verified. Open this app through Databricks and sign in again.")
             st.stop()
-        return identity
+        return identity, headers.get("X-Forwarded-Email") or identity
     if "local_identity" not in st.session_state:
         st.session_state.local_identity = "local-" + str(uuid.uuid4())
-    return st.session_state.local_identity
+    return st.session_state.local_identity, st.session_state.local_identity
 
 
-identity = user_identity()
-repo = Repository(Path(os.environ.get("HR_DATA_DIR", "/tmp/homicide-research")) / "workspaces.sqlite3", identity)
+identity, email = user_identity()
+workspace_path = Path(os.environ.get("HR_DATA_DIR", "/tmp/homicide-research")) / "workspaces.sqlite3"
 st.session_state["research_user"] = identity
-st.session_state["research_email"] = (st.context.headers.get("X-Forwarded-Email") or identity) if os.environ.get("HR_REQUIRE_PROXY_IDENTITY", "false").lower() == "true" else identity
-if st.session_state.get("workspace_owner") != identity:
+st.session_state["research_email"] = email
+if (st.session_state.get("workspace_owner"), st.session_state.get("workspace_path")) != (identity, workspace_path):
+    repo = Repository(workspace_path, identity)
     st.session_state.workspace, st.session_state.revision = repo.load()
     st.session_state.workspace_owner = identity
+    st.session_state.workspace_path = workspace_path
+    st.session_state.workspace_repository = repo
+repo = st.session_state.workspace_repository
 
 
 def save():
@@ -62,7 +69,7 @@ with st.sidebar:
         "Dataset",
         "Usage",
         "User Guide",
-    ], label_visibility="collapsed", key="nav_page")
+    ], label_visibility="collapsed", key="nav_page", width="stretch")
     from research_app.issue_ui import render as render_issue_form
     render_issue_form()
     st.divider()
@@ -75,7 +82,7 @@ if st.session_state.get("workspace_error"):
 
 try:
     {
-        "Search": search,
+        "Search": lead_search,
         "Cases": cases,
         "Dataset": dataset,
         "Usage": usage,

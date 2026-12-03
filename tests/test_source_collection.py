@@ -8,6 +8,45 @@ from research_app.source_collection import _public_address, _Text, collect_sourc
 
 
 class CollectionTests(unittest.TestCase):
+    def test_fragment_variants_reuse_one_document_and_preserve_query(self):
+        fetch = Mock(return_value={'text': 'Report'})
+        results = [dict(result_rank=i, url=url, snippet='') for i, url in enumerate([
+            'https://example.com/Report?id=1', 'https://EXAMPLE.com/Report?id=1#main',
+            'https://example.com/Report?id=2'], 1)]
+        assessments = [dict(result_rank=i, label='candidate_evidence') for i in range(1, 4)]
+        sources = collect_sources(results, assessments, 'run', fetch=fetch)
+        self.assertEqual(len(sources), 2)
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(len(next(iter(sources.values()))['search_results']), 2)
+
+    def test_links_are_preserved_and_failed_direct_fetch_is_not_repeated(self):
+        parser = _Text()
+        parser.feed('<a href="/report.pdf">Report</a>')
+        self.assertEqual(parser.links, ['/report.pdf'])
+        fetch = Mock(return_value=dict(text='Report index', links=['https://example.com/report.pdf']))
+        sources = collect_sources(self.results, self.assessments, 'run', fetch=fetch)
+        self.assertEqual(next(iter(sources.values()))['links'], ['https://example.com/report.pdf'])
+
+    def test_pdf_parser_rejects_image_only_documents_and_extracts_text(self):
+        from io import BytesIO
+        from pypdf import PdfWriter
+        from pypdf.generic import DictionaryObject, NameObject, DecodedStreamObject
+        from research_app.source_collection import pdf_text
+        writer = PdfWriter()
+        page = writer.add_blank_page(300, 300)
+        output = BytesIO()
+        writer.write(output)
+        with self.assertRaisesRegex(ValueError, 'OCR'):
+            pdf_text(output.getvalue())
+        font = DictionaryObject({NameObject('/Type'): NameObject('/Font'), NameObject('/Subtype'): NameObject('/Type1'), NameObject('/BaseFont'): NameObject('/Helvetica')})
+        page[NameObject('/Resources')] = DictionaryObject({NameObject('/Font'): DictionaryObject({NameObject('/F1'): font})})
+        stream = DecodedStreamObject()
+        stream.set_data(b'BT /F1 12 Tf 20 250 Td (Official report age 47) Tj ET')
+        page[NameObject('/Contents')] = stream
+        output = BytesIO()
+        writer.write(output)
+        self.assertIn('Official report age 47', pdf_text(output.getvalue()))
+
     def setUp(self):
         self.results = [dict(result_rank=1, url='https://example.com/article', title='Report', snippet='Excerpt')]
         self.assessments = [dict(result_rank=1, label='candidate_evidence')]

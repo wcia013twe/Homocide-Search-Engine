@@ -1,5 +1,6 @@
 """Durable source and claim references; exact source text lives in volume artifacts."""
 from copy import deepcopy
+from contextlib import nullcontext
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -113,7 +114,7 @@ class DatabricksDocuments:
             return next(iter(matches)) if len(matches) == 1 else None
 
 
-def persist_state(investigation_id, state, *, actor=None, document_store=None):
+def persist_state(investigation_id, state, *, actor=None, document_store=None, conn=None):
     """Return annotated state only after a complete evidence batch is committed.
 
     Delta metadata is synced first. A failed Postgres transaction may leave harmless
@@ -126,7 +127,7 @@ def persist_state(investigation_id, state, *, actor=None, document_store=None):
     if not isinstance(actor, str) or not actor.strip():
         raise ValueError('Authenticated researcher attribution is required.')
     documents = document_store or DatabricksDocuments()
-    with connection() as conn, conn.transaction():
+    with (connection() if conn is None else nullcontext(conn)) as conn, conn.transaction():
         # Lock only overlapping identities; unrelated investigations can persist together.
         locks = {'evidence-investigation:' + investigation_id}
         locks.update('evidence-document:' + url for source in result['sources'].values()
@@ -153,9 +154,11 @@ def persist_state(investigation_id, state, *, actor=None, document_store=None):
             if source.get('search_run_id') and source.get('result_rank') is not None:
                 original = dict(search_run_id=source['search_run_id'], result_rank=source['result_rank'],
                                 search_result_id=source.get('search_result_id'))
-                if not any(link['search_run_id'] == original['search_run_id'] and link['result_rank'] == original['result_rank'] for link in links):
+                if not any(link.get('search_run_id') == original['search_run_id'] and link.get('result_rank') == original['result_rank'] for link in links):
                     links.append(original)
             for link in links:
+                if link.get('result_rank') is None and link.get('discovered_from'):
+                    continue
                 if not link.get('search_result_id'):
                     link['search_result_id'] = documents.resolve_result(link['search_run_id'], link['result_rank'])
         with conn.pipeline():
@@ -172,6 +175,8 @@ def persist_state(investigation_id, state, *, actor=None, document_store=None):
                 conn.execute('INSERT INTO evidence_source_aliases VALUES (%s,%s,%s) ON CONFLICT DO NOTHING',
                              [investigation_id, source_id, source['version_id']])
                 for link in source['search_results']:
+                    if link.get('result_rank') is None and link.get('discovered_from'):
+                        continue
                     conn.execute('''INSERT INTO evidence_search_links(version_id,search_run_id,result_rank,search_result_id)
                         VALUES (%s,%s,%s,%s) ON CONFLICT (version_id,search_run_id,result_rank) DO UPDATE
                         SET search_result_id=COALESCE(evidence_search_links.search_result_id,EXCLUDED.search_result_id)''',

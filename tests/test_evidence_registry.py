@@ -97,6 +97,26 @@ from uuid import uuid4
 @unittest.skipUnless(os.environ.get('HR_COLLABORATION_TEST_DSN'), 'Set a disposable Postgres test DSN')
 class EvidenceRegistryDatabaseTests(unittest.TestCase):
     state = EvidenceRegistryTests.state
+    def test_direct_fetch_persists_and_replays_without_fake_search_rank(self):
+        from research_app.evidence_registry import persist_state, connection
+        state = self.state(self.directory.name)
+        source = next(iter(state['sources'].values()))
+        source['result_rank'] = None
+        source['search_results'] = [{'search_run_id': 'run-1', 'discovered_from': ['parent-source']}]
+        first = persist_state('direct-run', state, actor='alice', document_store=self.documents)
+        second = persist_state('direct-run', first, actor='alice', document_store=self.documents)
+        self.assertEqual(first, second)
+        self.documents.resolve_result.assert_not_called()
+        self.assertEqual(next(iter(second['sources'].values()))['search_results'][0]['discovered_from'], ['parent-source'])
+        with connection() as conn:
+            self.assertEqual(conn.execute('SELECT count(*) AS n FROM evidence_search_links').fetchone()['n'], 0)
+            self.assertEqual(conn.execute('SELECT count(*) AS n FROM evidence_source_aliases').fetchone()['n'], 1)
+        next(iter(second['sources'].values()))['result_rank'] = 1
+        mixed = persist_state('direct-run', second, actor='alice', document_store=self.documents)
+        self.assertEqual(len(next(iter(mixed['sources'].values()))['search_results']), 2)
+        with connection() as conn:
+            self.assertEqual(conn.execute('SELECT count(*) AS n FROM evidence_search_links').fetchone()['n'], 1)
+
     def setUp(self):
         import psycopg
         from psycopg import sql

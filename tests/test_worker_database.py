@@ -72,6 +72,30 @@ class WorkerDatabaseTests(TestCase):
         self.assertEqual(saved['revision'], 1)
         self.assertEqual(saved['status'], 'awaiting_review')
 
+    def test_comprehensive_mode_and_continuation_survive_worker_slices(self):
+        tasks.submit({'id': 'comprehensive', 'actor': 'alice', 'query': 'single incident'})
+        self.assertEqual(tasks.get_task('comprehensive', 'alice')['research_mode'], 'comprehensive')
+        self.assertEqual(tasks.get_task('a', 'alice')['research_mode'], 'comprehensive')
+        with tasks.connection() as conn:
+            initial = claim(conn)
+            finish(conn, initial, 'finished')
+            release(conn, initial)
+            command = claim(conn)
+            self.assertEqual(command['investigation_id'], 'comprehensive')
+            finish(conn, command, 'queued')
+            release(conn, command)
+            task = tasks.get_task('comprehensive', 'alice')
+            self.assertEqual(task['status'], 'queued')
+            self.assertEqual(task['stage'], 'continuation_pending')
+            self.assertIsNone(task['first_review_at'])
+            continuation = claim(conn)
+            self.assertEqual(continuation['investigation_id'], 'comprehensive')
+            self.assertEqual(continuation['payload'], {'action': 'retry'})
+            self.assertEqual(continuation['kind'], 'resume')
+            finish(conn, continuation, 'finished')
+            release(conn, continuation)
+        self.assertIsNotNone(tasks.get_task('comprehensive', 'alice')['first_review_at'])
+
     def test_publication_is_claimed_before_waiting_research(self):
         tasks.enqueue_publication('test-case', 1, 'alice')
         with tasks.connection() as conn:

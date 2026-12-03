@@ -5,6 +5,7 @@ from threading import Event, Thread
 
 from research_app import investigation_tasks as tasks
 from research_app.hosted_session import open_hosted_session, scoped_session_id
+from research_app.research_session import ResearchExecutionYielded
 
 LOG = logging.getLogger(__name__)
 def command_lock(command):
@@ -47,7 +48,7 @@ def heartbeat(command):
     def beat():
         while not stop.wait(15):
             try:
-                with tasks.connection() as conn:
+                with tasks.read_connection() as conn:
                     conn.execute("UPDATE investigation_commands SET heartbeat_at=now() WHERE id=%s AND status='running'", [command['id']])
                     conn.execute('UPDATE investigation_tasks SET heartbeat_at=now() WHERE id=%s', [command['investigation_id']])
             except Exception:
@@ -84,11 +85,14 @@ def execute(command):
         nonlocal last_stage
         if stage == last_stage:
             return
-        with tasks.connection() as conn:
+        with tasks.read_connection() as conn:
             conn.execute('UPDATE investigation_tasks SET stage=%s,heartbeat_at=now() WHERE id=%s AND actor=%s',
                          [stage, task['id'], actor])
         last_stage = stage
-    with open_hosted_session(key, report_stage=report_stage, investigation_id=task['id'], model_endpoint=task.get('model_endpoint')) as session:
+    mode = task.get('research_mode', 'standard')
+    mode_options = {'research_mode': mode} if mode == 'comprehensive' else {}
+    yielded = False
+    with open_hosted_session(key, report_stage=report_stage, investigation_id=task['id'], model_endpoint=task.get('model_endpoint'), **mode_options) as session:
         saved_evidence = None
         def progress(snapshot):
             nonlocal saved_evidence
@@ -100,22 +104,29 @@ def execute(command):
                 # Planning/status-only checkpoints already have registered evidence.
                 report_stage(snapshot.next[0] if snapshot.next else snapshot.values.get('status', 'finished'))
         session.progress = progress
-        if command['kind'] == 'start':
-            session.start(key, actor, task['query'], task.get('search_provider') or 'Exa', automatic_searches=True)
-        elif command['kind'] == 'resume':
-            if payload == {'action': 'retry'}:
-                session.retry(key, actor, task['query'], task.get('search_provider') or 'Exa')
+        try:
+            if command['kind'] == 'start':
+                session.start(key, actor, task['query'], task.get('search_provider') or 'Exa', automatic_searches=True, **mode_options)
+            elif command['kind'] == 'resume':
+                if payload == {'action': 'retry'}:
+                    session.retry(key, actor, task['query'], task.get('search_provider') or 'Exa', **mode_options)
+                else:
+                    session.resume(key, actor, payload)
+            elif command['kind'] == 'finalize':
+                session.finalize(key, actor, payload)
             else:
-                session.resume(key, actor, payload)
-        elif command['kind'] == 'finalize':
-            session.finalize(key, actor, payload)
-        else:
-            raise ValueError('Unsupported command.')
+                raise ValueError('Unsupported command.')
+        except ResearchExecutionYielded:
+            yielded = True
         snapshot = session.inspect(key, actor)
         state = persist_progress(task['id'], actor, snapshot)
     # Projection uses durable evidence identifiers and does not alter execution state.
     from research_app.collaboration import CaseStore
     CaseStore(actor).link_snapshot(task, state)
+    if yielded:
+        return 'queued'
+    if state.get('status') == 'research_incomplete':
+        return 'research_incomplete'
     return 'awaiting_review' if any(item.interrupts for item in snapshot.tasks) else 'finished'
 
 
@@ -126,6 +137,17 @@ def finish(conn, command, status, error=None):
         if command['investigation_id']:
             conn.execute('''UPDATE investigation_tasks SET status=%s,error=%s,heartbeat_at=now(),revision=revision+1
                 WHERE id=%s AND actor=%s''', [status, error, command['investigation_id'], command['actor']])
+        if status == 'queued' and not error:
+            from hashlib import sha256
+            from psycopg.types.json import Jsonb
+            # Closing this slice and scheduling its successor is one transaction.
+            conn.execute("UPDATE investigation_commands SET payload=payload || %s WHERE id=%s",
+                         [Jsonb({'execution_yield': True}), command['id']])
+            conn.execute("UPDATE investigation_tasks SET stage='continuation_pending' WHERE id=%s", [command['investigation_id']])
+            conn.execute("""INSERT INTO investigation_commands(id,investigation_id,actor,kind,payload)
+                VALUES (%s,%s,%s,'resume',%s) ON CONFLICT (id) DO NOTHING""",
+                ['continue:' + sha256(command['id'].encode()).hexdigest(), command['investigation_id'],
+                 command['actor'], Jsonb({'action': 'retry'})])
 
 
 def drain():
@@ -137,6 +159,9 @@ def drain():
                     with heartbeat(command):
                         status = execute(command)
                     finish(conn, command, status)
+                    if status == 'queued':
+                        tasks.dispatch()
+                        break
                 except Exception as exc:
                     LOG.exception('Command failed: %s', command['id'])
                     diagnostic_ref = ''

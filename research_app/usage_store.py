@@ -86,9 +86,10 @@ def finish_call(call_id, cost=None, usage=None):
                      [cost, usage.get('prompt_tokens'), usage.get('completion_tokens'), call_id])
 
 
-def runs(actor, days):
+def runs(actor, days, *, limit=50, offset=0):
     with read_connection() as conn:
-        return conn.execute('''SELECT t.id,t.query,t.created_at,t.status,t.search_provider,t.model_endpoint,
+        rows = conn.execute('''WITH usage_rows AS (
+            SELECT t.id,t.query,t.created_at,t.status,t.search_provider,t.model_endpoint,
             count(c.id) FILTER (WHERE c.kind='search' AND c.provider='Exa') AS calls,
             count(c.cost_usd) FILTER (WHERE c.kind='search' AND c.provider='Exa') AS priced_calls,
             sum(c.cost_usd) FILTER (WHERE c.kind='search' AND c.provider='Exa') AS cost,
@@ -100,7 +101,23 @@ def runs(actor, days):
             sum(c.output_tokens) FILTER (WHERE c.kind='model' AND c.provider=t.model_endpoint AND c.input_tokens IS NOT NULL AND c.output_tokens IS NOT NULL) AS output_tokens
             FROM investigation_tasks t LEFT JOIN research_usage_calls c ON c.investigation_id=t.id
             WHERE t.actor=%s AND t.created_at >= current_date - ((%s - 1) * interval '1 day')
-            GROUP BY t.id ORDER BY t.created_at DESC''', [actor, days]).fetchall()
+            GROUP BY t.id
+        ), summary AS (
+            SELECT count(*) AS total,
+                count(*) FILTER (WHERE status IN ('awaiting_review','finished','failed','interrupted')) AS completed,
+                count(*) FILTER (WHERE status IN ('awaiting_review','finished')) AS successes,
+                sum(cost) FILTER (WHERE search_provider='Exa') AS exa_cost,
+                sum(priced_calls) FILTER (WHERE search_provider='Exa') AS exa_priced,
+                bool_or(calls=0 OR priced_calls<calls) FILTER (WHERE search_provider='Exa') AS exa_partial
+            FROM usage_rows
+        ), page AS (
+            SELECT * FROM usage_rows ORDER BY created_at DESC,id DESC LIMIT %s OFFSET %s
+        )
+        SELECT page.*, summary.* FROM summary LEFT JOIN page ON TRUE
+        ORDER BY page.created_at DESC,page.id DESC''', [actor, days, limit, offset]).fetchall()
+    summary = {key: rows[0][key] for key in
+               ('total', 'completed', 'successes', 'exa_cost', 'exa_priced', 'exa_partial')}
+    return [row for row in rows if row['id'] is not None], summary
 
 
 

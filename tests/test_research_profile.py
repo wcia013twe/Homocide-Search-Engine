@@ -11,7 +11,7 @@ from research_app.search_provider import SearchResponse, SearchResult
 
 
 def answer(choice="fill"):
-    return {"type": "choice", "choice": choice, "probabilities": {
+    return {"type": "choice", "choice": choice, "supported_relation": "direct", "probabilities": {
         "fill": .9 if choice == "fill" else .1, "leave_empty": .1 if choice == "fill" else .9}, "confidence": .8}
 
 
@@ -165,6 +165,33 @@ if __name__ == "__main__":
 
 class ChatFieldDecisionTests(unittest.TestCase):
     @patch('research_app.model_request.requests.post')
+    def test_large_batch_avoids_provider_enum_limit_and_repairs_invalid_relation(self, post):
+        from research_app.research_profile import DatabricksChatFieldDecisions
+        client = Mock()
+        client.config.host = 'https://workspace.example'
+        claims = [dict(claim_id=str(i), field='age', value=47, source_id='s', passage='47') for i in range(38)]
+        sizes = []
+        def respond(*args, **kwargs):
+            schema = kwargs['json']['response_format']['json_schema']['schema']
+            ids = schema['properties']['answers']['required']
+            sizes.append(len(ids))
+            answers = {key: answer() for key in ids}
+            if len(sizes) == 1:
+                answers['0']['supported_relation'] = 'invented'
+            response = Mock()
+            response.json.return_value = {'choices': [{'finish_reason': 'stop', 'message': {
+                'content': json.dumps({'answers': answers})}}]}
+            return response
+        post.side_effect = respond
+        result = DatabricksChatFieldDecisions('endpoint', client)('seed', claims,
+            {'s': {'url': 'https://example.com', 'text': '47'}}, {})
+        schema = post.call_args.kwargs['json']['response_format']['json_schema']['schema']
+        self.assertNotIn('"enum"', json.dumps(schema))
+        self.assertEqual(len(result['answers']), 38)
+        self.assertEqual(sizes, [16, 16, 16, 6])
+        self.assertIn('Invalid supported_relation', result['batches'][0]['correction_attempts'][0]['error'])
+
+    @patch('research_app.model_request.requests.post')
     def test_invalid_decisions_are_corrected_without_reextracting(self, post):
         from research_app.research_profile import DatabricksChatFieldDecisions
         client = Mock()
@@ -194,6 +221,23 @@ class ChatFieldDecisionTests(unittest.TestCase):
 
 
 class ClaimExtractionTests(unittest.TestCase):
+    @patch('research_app.model_request.requests.post')
+    def test_empty_candidate_is_repaired_before_field_validation(self, post):
+        from research_app.research_profile import DatabricksClaimExtractor
+        claim = dict(subject_id='victim_1', field='age', value='', passage_id='p0')
+        def response(value):
+            return {'choices': [{'finish_reason': 'stop', 'message': {
+                'content': json.dumps({'claims': [{**claim, 'value': value}]})}}]}
+        post.return_value.json.side_effect = [response(''), response('47')]
+        client = Mock()
+        client.config.host = 'https://workspace.example'
+        with patch('databricks.sdk.WorkspaceClient', return_value=client):
+            extractor = DatabricksClaimExtractor('endpoint', ['age'])
+            result = extractor('seed', {'s': {'text': 'She was 47.', 'url': 'https://example.com'}})
+        self.assertEqual([item['value'] for item in result], ['47'])
+        self.assertEqual(extractor.extraction_issues, [])
+        self.assertEqual(post.call_count, 2)
+
     @patch('research_app.model_request.requests.post')
     def test_repairs_bad_reference_and_keeps_previously_valid_claims(self, post):
         from research_app.research_profile import DatabricksClaimExtractor

@@ -9,9 +9,12 @@ from psycopg.types.json import Jsonb
 
 from research_app.investigation_tasks import connection, read_connection
 from research_app.repository import ConflictError
-from research_app.gold_fields import GOLD_FIELDS, CODEBOOK_VERSION, EXCERPT_REQUIRED_FIELDS
+from research_app.gold_fields import (
+    GOLD_FIELDS, CODEBOOK_VERSION, EXCERPT_REQUIRED_FIELDS, INCIDENT_COUNTY, INCIDENT_STATE, JURISDICTION_FIELDS,
+)
 from research_app.coding_review import apply_coding_review
 from research_app.evidence_groups import case_evidence
+from research_app.jurisdiction import state_code
 
 
 def _annotate_links(links, conn):
@@ -62,6 +65,22 @@ def setup():
         conn.execute(Path(__file__).resolve().parents[1].joinpath('sql/postgres/001_collaboration.sql').read_text())
         conn.execute(Path(__file__).resolve().parents[1].joinpath('sql/postgres/004_publication_attempts.sql').read_text())
         conn.execute(Path(__file__).resolve().parents[1].joinpath('sql/postgres/008_archive_investigations.sql').read_text())
+        conn.execute(Path(__file__).resolve().parents[1].joinpath('sql/postgres/011_case_investigation_numbers.sql').read_text())
+        conn.execute(Path(__file__).resolve().parents[1].joinpath('sql/postgres/012_research_leads.sql').read_text())
+
+
+_CASE_PROGRESS_COLUMNS = """
+    EXISTS (
+        SELECT 1 FROM research_case_investigations i
+        LEFT JOIN investigation_tasks t ON t.id=i.investigation_id
+        WHERE i.case_id=c.id AND i.archived_at IS NULL
+          AND (i.snapshot <> '{}'::jsonb OR t.status <> 'queued')
+    ) AS research_started,
+    EXISTS (
+        SELECT 1 FROM research_case_publications p
+        WHERE p.case_id=c.id AND p.revision=c.revision AND p.status='published'
+    ) AS current_published
+"""
 
 
 class CaseStore:
@@ -72,21 +91,32 @@ class CaseStore:
 
     def list_cases(self, mine=False):
         with read_connection() as conn:
-            return conn.execute('''SELECT c.*, (SELECT count(*) FROM research_case_investigations i
-                WHERE i.case_id=c.id AND i.archived_at IS NULL) AS investigations,
+            return conn.execute(f'''SELECT c.*, {_CASE_PROGRESS_COLUMNS}, activity.*,
+                l.state AS lead_state, l.county AS lead_county, l.year AS lead_year,
                 (SELECT max(revision) FROM research_case_publications p WHERE p.case_id=c.id) AS approved_revision
-                FROM research_cases c WHERE (NOT %s OR c.created_by=%s OR EXISTS
+                FROM research_cases c
+                LEFT JOIN research_leads l ON l.lead_id=c.lead_id
+                CROSS JOIN LATERAL (
+                    SELECT count(*) AS investigations,
+                           count(*) FILTER (WHERE t.status='running') AS running_jobs,
+                           count(*) FILTER (WHERE t.status='queued') AS queued_jobs
+                    FROM research_case_investigations i
+                    LEFT JOIN investigation_tasks t ON t.id=i.investigation_id
+                    WHERE i.case_id=c.id AND i.archived_at IS NULL
+                ) activity
+                WHERE (NOT %s OR c.created_by=%s OR EXISTS
                 (SELECT 1 FROM research_case_investigations i WHERE i.case_id=c.id AND i.owner=%s AND i.archived_at IS NULL))
                 AND (NOT EXISTS (SELECT 1 FROM research_case_investigations i WHERE i.case_id=c.id)
                      OR EXISTS (SELECT 1 FROM research_case_investigations i WHERE i.case_id=c.id AND i.archived_at IS NULL))
-                ORDER BY c.created_at DESC''', [mine, self.actor, self.actor]).fetchall()
+                ORDER BY c.created_at DESC, c.id DESC''', [mine, self.actor, self.actor]).fetchall()
 
     def get(self, case_id):
         with read_connection() as conn:
-            case = conn.execute('SELECT * FROM research_cases WHERE id=%s', [case_id]).fetchone()
+            case = conn.execute(f'SELECT c.*, {_CASE_PROGRESS_COLUMNS} FROM research_cases c WHERE c.id=%s',
+                                [case_id]).fetchone()
             if not case:
                 raise ValueError('Case not found.')
-            case['investigations'] = conn.execute('SELECT * FROM research_case_investigations WHERE case_id=%s AND archived_at IS NULL ORDER BY linked_at', [case_id]).fetchall()
+            case['investigations'] = conn.execute('SELECT * FROM research_case_investigations WHERE case_id=%s AND archived_at IS NULL ORDER BY linked_at, investigation_id', [case_id]).fetchall()
             _annotate_links(case['investigations'], conn)
             case['history'] = conn.execute('SELECT * FROM research_case_history WHERE case_id=%s ORDER BY id DESC', [case_id]).fetchall()
             case['publications'] = conn.execute('SELECT * FROM research_case_publications WHERE case_id=%s ORDER BY revision DESC', [case_id]).fetchall()
@@ -184,6 +214,21 @@ class CaseStore:
         conn.execute('''INSERT INTO research_case_history(case_id,revision,action,actor,reason,payload)
             VALUES (%s,%s,%s,%s,%s,%s)''', [case_id, revision, action, self.actor, reason, Jsonb(payload)])
         return revision
+
+    def rename(self, case_id, expected_title, title):
+        title = title.strip()
+        if not title:
+            raise ValueError('Enter a case title.')
+        with connection() as conn, conn.transaction():
+            case = conn.execute('SELECT title FROM research_cases WHERE id=%s FOR UPDATE',
+                                [case_id]).fetchone()
+            if not case:
+                raise ValueError('Case not found.')
+            if case['title'] == title:
+                return
+            if case['title'] != expected_title:
+                raise ConflictError('The case title changed. Review the current title before editing again.')
+            conn.execute('UPDATE research_cases SET title=%s WHERE id=%s', [title, case_id])
 
     def archive_investigation(self, case_id, investigation_id, expected_revision):
         """Hide a team investigation and invalidate any review choices using it."""
@@ -295,15 +340,21 @@ class CaseStore:
             return self._approve_locked(conn, case, reason)
 
     def _approve_locked(self, conn, case, reason):
-        missing = set(GOLD_FIELDS) - {'case_id'} - set(case['fields'])
+        missing = set(GOLD_FIELDS) - {'case_id', *JURISDICTION_FIELDS} - set(case['fields'])
         if missing:
             raise ValueError('Review every gold field before approval: ' + ', '.join(sorted(missing)))
         links = conn.execute('SELECT investigation_id,owner,snapshot FROM research_case_investigations WHERE case_id=%s AND archived_at IS NULL', [case['id']]).fetchall()
         _annotate_links(links, conn)
         projected, sources = case_evidence(links, case['fields'])
-        subjects = {c.get('subject_id', 'incident') for item in projected.values() for c in item.get('claims', [])}
-        if any(sum(subject.startswith(role + '_') for subject in subjects) > 1 for role in ('victim', 'offender')):
-            raise ValueError('Multiple people require review of the gold row model before publication.')
+        for role, extra in (('Victim', {'NatureOfDeath'}),
+                            ('Offender', {'If Offender Died By Suicide, What Weapon method Was Used?'})):
+            subjects = {c.get('subject_id', 'incident')
+                for name, choice in case['fields'].items()
+                if (name.startswith(role + ' ') or name in extra) and choice.get('status') == 'Reported'
+                for c in projected.get(name, {}).get('claims', [])
+                if c['claim_id'] in choice.get('claim_ids', []) and c.get('subject_id', 'incident') != 'incident'}
+            if len(subjects) > 1:
+                raise ValueError('Selected ' + role.lower() + ' fields refer to multiple people. Select one person or leave ambiguous fields Unclear.')
         review_fields = {key: value for key, value in case['fields'].items() if key != 'case_id'}
         profile = {key: projected.get(key, {'claims': []}) for key in review_fields}
         validated = apply_coding_review(profile, sources,
@@ -311,7 +362,20 @@ class CaseStore:
              'fields': {key: {**value, 'source_ids': value.get('source_ids', value.get('evidence', []))}
                         for key, value in review_fields.items()}}, tuple(review_fields),
             excerpt_required_fields=EXCERPT_REQUIRED_FIELDS, allow_unreferenced_uncertainty=True)
-        payload = {'fields': validated['coded_fields'], 'gold_key': case['gold_key'], 'reason': reason.strip(),
+        coded = validated['coded_fields']
+        state_field = coded.get(INCIDENT_STATE, {})
+        county_field = coded.get(INCIDENT_COUNTY, {})
+        if state_field.get('status') == 'Reported':
+            state = state_code(state_field['value'])
+            if state is None:
+                raise ValueError('Choose a supported incident state name or postal code.')
+            state_field['value'] = state
+        if county_field.get('status') == 'Reported':
+            county = ' '.join(county_field['value'].split())
+            if not any(character.isalpha() for character in county):
+                raise ValueError('Choose a county or county-equivalent name.')
+            county_field['value'] = county
+        payload = {'fields': coded, 'gold_key': case['gold_key'], 'reason': reason.strip(),
                    'investigations': links, 'evidence_fields': projected, 'sources': sources,
                    'codebook_version': CODEBOOK_VERSION, 'snapshot_version': 2}
         created = conn.execute('''INSERT INTO research_case_publications(case_id,revision,approved_by,snapshot)
@@ -323,8 +387,14 @@ class CaseStore:
 
         return case['revision']
 
-    def publications(self):
+    def publications(self, gold_keys=None):
         with read_connection() as conn:
+            if gold_keys is not None:
+                return conn.execute('''SELECT DISTINCT ON (c.gold_key)
+                    c.gold_key, p.case_id, p.revision, p.approved_by, p.approved_at, p.status
+                    FROM research_cases c JOIN research_case_publications p ON p.case_id=c.id
+                    WHERE c.gold_key = ANY(%s) AND p.status='published'
+                    ORDER BY c.gold_key, p.revision DESC''', [list(gold_keys)]).fetchall()
             return conn.execute('''SELECT p.*,c.title,c.gold_key FROM research_case_publications p
                 JOIN research_cases c ON c.id=p.case_id ORDER BY p.approved_at DESC''').fetchall()
 

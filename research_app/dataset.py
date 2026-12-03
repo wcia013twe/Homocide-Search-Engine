@@ -14,7 +14,8 @@ from research_app.gold import GOLD_FIELDS, GoldStore, STATES
 
 DATASET_COLUMNS = (*GOLD_FIELDS, 'Approved on', 'Approved by')
 DEFAULT_COLUMNS = ('case_id', 'Victim Name_First', 'Victim Name_Last',
-                   'Incident Information_Location', 'Date Of Incident', 'Approved on', 'Approved by')
+                   'Incident Information_Location',
+                   'Date Of Incident', 'Approved on', 'Approved by')
 
 
 def _dataset_rows(records, published):
@@ -27,17 +28,31 @@ def _dataset_rows(records, published):
     return rows
 
 
-def _export_csv(published, selection):
+def _export_csv(published, selection, *, actor=None):
+    records = GoldStore().export_records(**selection)
+    if actor is not None:
+        receipts, _ = _history(actor, records, cached=False)
+        published = _latest_receipts(receipts)
     output = StringIO(newline='')
     writer = csv.DictWriter(output, fieldnames=DATASET_COLUMNS)
     writer.writeheader()
-    writer.writerows(_dataset_rows(GoldStore().export_records(**selection), published))
+    writer.writerows(_dataset_rows(records, published))
     return output.getvalue().encode('utf-8-sig')
 
 
 @st.cache_data(ttl=30, max_entries=8, scope='session', show_spinner=False)
-def _publications(actor):
-    return CaseStore(actor).publications()
+def _publications(actor, keys):
+    return CaseStore(actor).publications(keys)
+
+
+def _latest_receipts(receipts):
+    published = {}
+    for receipt in receipts:
+        key = receipt['gold_key']
+        if receipt['status'] == 'published' and (key not in published or
+                receipt['revision'] > published[key]['revision']):
+            published[key] = receipt
+    return published
 
 
 @st.cache_data(ttl=30, max_entries=32, scope='session', show_spinner='Loading dataset…')
@@ -84,7 +99,7 @@ def _gold_records(actor):
             year = st.selectbox('Year', [None] + years,
                                 format_func=lambda value: value or 'All years',
                                 key='dataset_year', on_change=_reset_page)
-            st.caption('State matches a state name or postal code at the end of the recorded location. Year uses the incident date. Missing values appear under All states and All years.')
+            st.caption('State uses the recorded location. Year uses the incident date.')
         if pages > 1:
             page = st.number_input('Page', min_value=1, max_value=pages, step=1,
                                    key='dataset_page', on_change=_reset_record, width=180)
@@ -95,12 +110,8 @@ def _gold_records(actor):
             st.info('No records match. Clear the search or change the state and year filters.' if state or year or query.strip()
                     else 'No Dataset records are available yet.')
             return
-        receipts, history_available = _history(actor)
-        published = {}
-        for receipt in receipts:
-            if receipt['status'] == 'published' and (receipt['gold_key'] not in published or
-                    receipt['revision'] > published[receipt['gold_key']]['revision']):
-                published[receipt['gold_key']] = receipt
+        receipts, history_available = _history(actor, records)
+        published = _latest_receipts(receipts)
         rows = _dataset_rows(records, published)
         columns_control, export = st.columns([1, 2], vertical_alignment='bottom')
         with columns_control.popover('Columns', icon=':material/view_column:', width='stretch'):
@@ -108,7 +119,7 @@ def _gold_records(actor):
                                      format_func=lambda field: 'Record ID' if field == 'case_id' else field,
                                      key='dataset_columns')
         export.download_button('Download matching records (CSV)',
-                               data=lambda: _export_csv(published, selection),
+                               data=lambda: _export_csv({}, selection, actor=actor),
                                file_name='homicide_dataset.csv', mime='text/csv',
                                on_click='ignore', key='dataset_export',
                                help=f'All {total:,} matching records, with every golden-row field and approval metadata. Includes columns hidden from the table.')
@@ -143,13 +154,17 @@ def _gold_records(actor):
         st.error('Dataset records are temporarily unavailable. Check warehouse access and reload.')
 
 
-def _history(actor):
+def _history(actor, records, *, cached=True):
     if database_configured():
         try:
-            return _publications(actor), True
+            keys = tuple(sorted({record['case_id'] for record in records if record.get('case_id')}))
+            if not keys:
+                return [], True
+            return (_publications(actor, keys) if cached else CaseStore(actor).publications(keys)), True
         except Exception as issue_exc:
             capture_error(issue_exc, "dataset._history")
-            st.warning('Approval history is unavailable. Check shared case storage and reload.')
+            if cached:
+                st.warning('Approval history is unavailable. Check shared case storage and reload.')
     return [], False
 
 

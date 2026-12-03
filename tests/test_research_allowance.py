@@ -9,6 +9,14 @@ from research_app.research_session import open_session
 
 class AllowanceTests(unittest.TestCase):
     @patch('research_app.usage_store.read_connection')
+    def test_exhausted_allowance_blocks_additional_research(self, connection):
+        row = connection.return_value.__enter__.return_value.execute.return_value.fetchone
+        row.side_effect = [{'calls': 100, 'tokens': 900000, 'cost': 100, 'unpriced': 2},
+                           {'input_price': '1', 'output_price': '2'}]
+        with self.assertRaises(ResearchAllowanceReached):
+            check_allowance('case', 'model', {'max_tokens': 16000})
+
+    @patch('research_app.usage_store.read_connection')
     def test_preflight_reserves_output_and_accounts_for_prior_calls(self, connection):
         row = connection.return_value.__enter__.return_value.execute.return_value.fetchone
         row.side_effect = [{'calls': 22, 'tokens': 0}, None]

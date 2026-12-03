@@ -1,18 +1,31 @@
 """Case library and the shared Investigations, Review, and Sources workspace."""
 from html import escape
 
+import pandas as pd
 import streamlit as st
 from research_app.issue_reporting import capture_error
 
 from research_app.collaboration import CaseStore
-from research_app.investigation_progress import submitted_text
+from research_app.investigation_progress import STAGES, submitted_datetime
 from research_app.evidence_groups import case_evidence, deduplicate_sources
-from research_app.evidence_view import render_fields
+from research_app.evidence_view import render_fields, render_source_title
 from research_app.investigation_tasks import database_configured, list_case_tasks
+from research_app.gold_fields import INCIDENT_COUNTY, INCIDENT_STATE
+from research_app.jurisdiction import STATES, incident_year, location_state, state_code
 from research_app.repository import ConflictError
 
 
+@st.cache_data(ttl=15, max_entries=4, scope='session', show_spinner='Loading cases…')
+def case_listing(actor, mine=False):
+    return CaseStore(actor).list_cases(mine)
+
+
+def _reset_library_page():
+    st.session_state['case_library_page'] = 1
+
+
 def open_case(case_id, tab='Investigations'):
+    st.session_state.pop('case_investigation_form', None)
     st.session_state['case_to_open'] = case_id
     st.session_state['case_tab_to_open'] = tab
     st.session_state['nav_page'] = 'Cases'
@@ -24,10 +37,15 @@ def _start_investigation(case=None):
     st.session_state['investigation_case_title'] = case['title'] if case else None
     st.session_state['search_target_case'] = None if case else '__new_case__'
     st.session_state['search_live_query'] = ''
-    st.session_state['nav_page'] = 'Search'
+    st.session_state['case_investigation_form'] = True
+    st.session_state['nav_page'] = 'Cases'
 
 
 def render(workspace, save):
+    if st.session_state.get('case_investigation_form'):
+        from research_app.search import render as render_investigation_form
+        render_investigation_form(workspace, save)
+        return
     if not database_configured():
         st.title('Cases')
         st.info('Connect shared case storage to view team investigations and save reviews.')
@@ -59,73 +77,177 @@ def _render(store):
         _library(store)
 
 
+_STATUS_COLORS = {'Not Started': '#64748b', 'In Review': '#b45309', 'Completed': '#15803d'}
+_ACTIVE_JOB_ICONS = {'running': '▶', 'queued': '◷'}
+
+
+def _case_investigation_summary(case):
+    parts = [str(case['investigations'])]
+    for status, icon in _ACTIVE_JOB_ICONS.items():
+        count = case.get(f'{status}_jobs', 0)
+        if count:
+            parts.append(f'{icon} {count} {status}')
+    return ' · '.join(parts)
+
+
+def _case_status(case):
+    if case.get('current_published'):
+        return 'Completed'
+    if case.get('research_started') or any(field != 'case_id' for field in case['fields']):
+        return 'In Review'
+    return 'Not Started'
+
+
+def _field_value(fields, name):
+    field = fields.get(name)
+    return field.get('value') if isinstance(field, dict) else field
+
+
 def _library(store):
     heading, action = st.columns([4, 1], vertical_alignment='center')
     heading.title('Cases')
     action.button('New case', icon=':material/add:', on_click=_start_investigation, width='stretch')
-    st.caption('Organize research, investigations, and Dataset contributions.')
-    metrics = st.columns(3)
     scope, search, status = st.columns([1, 3, 1])
-    mine = scope.selectbox('Show', ['All team cases', 'My cases']) == 'My cases'
-    term = search.text_input('Search cases', placeholder='Case title or identifier').strip().casefold()
-    status_filter = status.selectbox('Case status', ['All statuses', 'Open', 'Closed'], key='case_status',
-                                    help='Closed means the current revision is approved. New findings or changes require review again.')
-    st.markdown('<style>[class*="st-key-approved_case_"] {background-color:#F5F7F8}</style>', unsafe_allow_html=True)
-    with st.spinner('Loading cases…', show_time=True):
-        cases = store.list_cases(mine)
-    approved = lambda case: case.get('approved_revision') == case['revision']
-    metrics[0].metric('Total cases', len(cases))
-    metrics[1].metric('Open cases', sum(not approved(case) for case in cases))
-    metrics[2].metric('Investigations', sum(case['investigations'] for case in cases))
-    visible = [case for case in cases if (not term or term in (case['title'] + ' ' + case['gold_key']).casefold())
-               and (status_filter == 'All statuses' or approved(case) == (status_filter == 'Closed'))]
+    mine = scope.selectbox('Show', ['All team cases', 'My cases'],
+                           on_change=_reset_library_page) == 'My cases'
+    term = search.text_input('Search cases', placeholder='Name, location, year, or case ID',
+                             on_change=_reset_library_page).strip().casefold()
+    status_filter = status.selectbox('Case status', ['All statuses', *_STATUS_COLORS], key='case_status',
+                                     on_change=_reset_library_page)
+    st.button('Refresh cases', on_click=case_listing.clear)
+    cases = case_listing(store.actor, mine)
+
+    visible = []
+    for case in cases:
+        stage = _case_status(case)
+        fields = case['fields']
+        location = _field_value(fields, 'Incident Information_Location')
+        state = state_code(_field_value(fields, INCIDENT_STATE)) or location_state(location) or case.get('lead_state')
+        county_name = _field_value(fields, INCIDENT_COUNTY) or case.get('lead_county') or ''
+        year = incident_year(_field_value(fields, 'Date Of Incident')) or case.get('lead_year')
+        searchable = ' '.join(str(value) for value in (
+            case['title'], location or '', state or '', STATES.get(state, ''), county_name,
+            year or '', case['gold_key'], case['id'],
+        )).casefold()
+        if term in searchable and (status_filter == 'All statuses' or stage == status_filter):
+            visible.append((case['id'], {'Case': case['title'], 'Location': location or '',
+                                        'State': state or '', 'County': county_name, 'Year': year,
+                                        'Status': stage, 'Investigations': _case_investigation_summary(case)}))
+
+    counts = [f"{sum(row['Status'] == stage for _, row in visible)} {stage.lower()}"
+              for stage in _STATUS_COLORS]
+    st.caption(f"{len(visible)} {'case' if len(visible) == 1 else 'cases'} | " + ' | '.join(counts))
     if not visible:
         st.info('No matching cases.' if cases else 'No cases yet. Start a new case with its first investigation.')
-    for case in visible:
-        is_approved = approved(case)
-        with st.container(border=True, key=('approved_case_' if is_approved else 'case_card_') + case['id']):
-            title, action = st.columns([4, 1], vertical_alignment='center')
-            if is_approved:
-                title.markdown('<h3 style="color:#586671">' + escape(case['title']) + '</h3>', unsafe_allow_html=True)
-            else:
-                title.subheader(case['title'])
-            action.button('Open case →', key='open_case_' + case['id'], on_click=open_case, args=(case['id'],), width='stretch')
-            st.caption(case['gold_key'])
-            reviewed = len(set(case['fields']) - {'case_id'})
-            st.caption(f"{case['investigations']} investigations · {reviewed} reviewed fields · " + ('Closed' if is_approved else 'Open · Needs review'))
+        return
+
+    page_size = 50
+    pages = (len(visible) + page_size - 1) // page_size
+    if st.session_state.get('case_library_page', 1) > pages:
+        st.session_state['case_library_page'] = pages
+    page = st.number_input('Page', 1, pages, step=1, key='case_library_page') if pages > 1 else 1
+    visible = visible[(page - 1) * page_size:page * page_size]
+    case_ids = tuple(case_id for case_id, _ in visible)
+    table = pd.DataFrame([row for _, row in visible])
+    table['Year'] = table['Year'].astype('Int64')
+    if not table['Location'].any():
+        table = table.drop(columns='Location')
+    table['Case'] = table['Case'] + ' →'
+    click_key = f'case_library_open_{case_ids}'
+
+    def open_row():
+        click = st.session_state.get(click_key)
+        if click is not None and 0 <= click['row'] < len(case_ids):
+            open_case(case_ids[click['row']])
+
+    styled = table.style.map(lambda stage: f'color: {_STATUS_COLORS[stage]}', subset=['Status'])
+    st.dataframe(
+        styled, hide_index=True, width='stretch', height=min(420, 36 + 35 * len(visible)),
+        column_config={'Case': st.column_config.ButtonColumn(
+            'Case', alignment='left', type='tertiary', on_click=open_row, key=click_key)},
+    )
 
 
 def _back_to_library():
     st.session_state.pop('case_workspace_id', None)
+    st.session_state.pop('case_investigation_form', None)
+    st.session_state.pop('editing_case_title', None)
 
 
 def _detail(store, case):
-    st.title(case['title'])
-    back, action = st.columns([4, 1], vertical_alignment='center')
-    back.button('← Case library', on_click=_back_to_library)
-    action.button('New investigation', on_click=_start_investigation, args=(case,), width='stretch')
-    st.caption(f"Case {case['gold_key']} · Revision {case['revision']}")
+    st.button('← Cases', on_click=_back_to_library)
+    if st.session_state.get('editing_case_title') == case['id']:
+        title_key = f"case_title_{case['id']}_{case['title']}"
+        with st.container(key='case_title_editor'):
+            with st.form('rename_case_' + case['id'], border=False):
+                st.text_input('Case title', value=case['title'], key=title_key, label_visibility='collapsed')
+                with st.container(horizontal=True):
+                    st.form_submit_button('Save title', type='primary', on_click=_save_case_title,
+                                          args=(store, case['id'], case['title'], title_key))
+                    st.form_submit_button('Cancel', on_click=st.session_state.pop,
+                                          args=('editing_case_title', None))
+    else:
+        heading, edit = st.columns([5, 1], vertical_alignment='center')
+        heading.title(case['title'])
+        edit.button(':material/edit:', help='Edit case title', key='edit_case_title',
+                    on_click=st.session_state.__setitem__, args=('editing_case_title', case['id']))
+    st.caption(_case_status(case))
+    with st.expander('Case details'):
+        st.caption(f"Case {case['gold_key']} · Revision {case['revision']}")
     latest = case['publications'][0] if case['publications'] else None
-    is_approved = bool(latest and latest['revision'] == case['revision'])
-    st.caption('Closed · Current revision approved' if is_approved else 'Open · Needs review')
+    _case_tabs(store, case, latest)
+
+
+def _save_case_title(store, case_id, expected_title, title_key):
+    try:
+        store.rename(case_id, expected_title, st.session_state[title_key])
+    except (ConflictError, ValueError) as exc:
+        st.session_state['workspace_error'] = str(exc)
+    except Exception as exc:
+        capture_error(exc, 'cases.rename')
+        st.session_state['workspace_error'] = 'Could not save the case title. Try again.'
+    else:
+        case_listing.clear()
+        st.session_state.pop('editing_case_title', None)
+        st.session_state['workspace_notice'] = 'Case title saved.'
+
+
+@st.fragment
+def _case_tabs(store, case, latest):
     tabs = st.tabs(['Investigations', 'Review', 'Sources'], key='case_tabs_' + case['id'], on_change='rerun')
-    with tabs[0]:
-        _investigations(case, active=tabs[0].open)
-    # Keep the form mounted across tabs so unsaved choices survive navigation.
+    if tabs[0].open:
+        with tabs[0]:
+            _investigations(case, active=True)
+    review_key = 'case_review_visited_' + case['id']
+    if tabs[1].open:
+        st.session_state[review_key] = True
+    # Keep a visited review form mounted so unsaved choices survive tab switches.
+    if not (st.session_state.get(review_key) or tabs[2].open):
+        return
     fields, sources = case_evidence(case['investigations'], case['fields'])
     fields.setdefault('case_id', {}).update(value=case['gold_key'], status='Case identifier')
-    with tabs[1]:
-        _review(store, case, fields, sources, latest)
-    with tabs[2]:
-        _sources(sources)
+    if st.session_state.get(review_key):
+        with tabs[1]:
+            if st.button('Refresh case', key='refresh_review_' + case['id']):
+                st.rerun()
+            _review(store, case, fields, sources, latest)
+    if tabs[2].open:
+        with tabs[2]:
+            if st.button('Refresh case', key='refresh_sources_' + case['id']):
+                st.rerun()
+            _sources(sources, fields, _investigation_numbers(case['investigations']))
+
+
+def _investigation_numbers(links):
+    return {link['investigation_id']: link.get('investigation_number') or number
+            for number, link in enumerate(links, 1)}
 
 
 def _investigations(case, active):
     tasks = list_case_tasks(case['id'])
     key = 'case_investigation_' + case['id']
     selected = next((task for task in tasks if task['id'] == st.session_state.get(key)), None)
-    selected = selected or (tasks[0] if tasks else None)
-    polling = bool(active and selected and selected['status'] in ('queued', 'running'))
+    polling = active and any(task['status'] in _ACTIVE_JOB_ICONS for task in ([selected] if selected else tasks))
     first_render = True
 
     @st.fragment(run_every='2s' if polling else None)
@@ -133,21 +255,35 @@ def _investigations(case, active):
         nonlocal first_render
         current_tasks = tasks if first_render else list_case_tasks(case['id'])
         first_render = False
-        st.caption(f"{len(current_tasks)} team investigation{'s' if len(current_tasks) != 1 else ''}")
-        if not current_tasks:
-            st.info('No investigations yet. Start an investigation for this case.')
-            return
         key = 'case_investigation_' + case['id']
         by_id = {task['id']: task for task in current_tasks}
-        if st.session_state.get(key) not in by_id:
-            st.session_state[key] = current_tasks[0]['id']
-        selected = st.selectbox('Investigation', list(by_id), key=key,
-            format_func=lambda task_id: by_id[task_id]['query'] + ' · ' + submitted_text(by_id[task_id])
-                + ' · ' + by_id[task_id]['status'].replace('_', ' ').capitalize())
-        if st.button('Refresh investigation', key='refresh_investigation_' + case['id']):
+        numbers = _investigation_numbers(case.get('investigations', []))
+        for task in reversed(current_tasks):
+            if task['id'] not in numbers:
+                # A link can be created while the in-page investigation list is polling.
+                numbers[task['id']] = task.get('investigation_number')
+        selected = st.session_state.get(key)
+        if selected not in by_id:
+            st.session_state.pop(key, None)
+            selected = None
+        if not selected:
+            _investigation_timeline(current_tasks, numbers, key)
+            if polling != (active and any(task['status'] in _ACTIVE_JOB_ICONS for task in current_tasks)):
+                st.rerun()
+            return
+        back, utilities = st.columns([2, 1], vertical_alignment='center')
+        if back.button('← All investigations', type='tertiary', key='back_investigations_' + case['id']):
+            st.session_state.pop(key, None)
             st.rerun()
-        if st.button('Archive investigation', icon=':material/archive:', key='archive_investigation_' + case['id'],
-                     help='Hide this investigation for the team and exclude its evidence from Review. Saved data is retained.'):
+        with utilities:
+            with st.container(horizontal=True, horizontal_alignment='right'):
+                with st.popover(':material/more_horiz:', help='Investigation actions'):
+                    if st.button('Refresh investigation', icon=':material/refresh:', type='tertiary',
+                                 key='refresh_investigation_' + case['id']):
+                        st.rerun()
+                    archive = st.button('Archive investigation', icon=':material/archive:', key='archive_investigation_' + case['id'],
+                                        help='Hide this investigation for the team and exclude its evidence from Review. Saved data is retained.')
+        if archive:
             try:
                 CaseStore(st.session_state['research_user']).archive_investigation(case['id'], selected, case['revision'])
             except (ConflictError, ValueError) as exc:
@@ -158,17 +294,60 @@ def _investigations(case, active):
                 st.error('Unable to archive this investigation. Refresh and try again.')
                 return
             st.session_state['workspace_notice'] = 'Investigation archived and removed from case review.'
+            case_listing.clear()
+            st.session_state.pop(key, None)
             st.rerun()
         needs_polling = bool(active and by_id[selected]['status'] in ('queued', 'running'))
         if polling != needs_polling:
             st.rerun()
         if active:
             from research_app.investigation_detail import render_live
-            render_live(by_id[selected], case_id=case['id'])
+            saved_state = next((link.get('snapshot') for link in case.get('investigations', [])
+                                if link['investigation_id'] == selected), None)
+            render_live(by_id[selected], case_id=case['id'], investigation_number=numbers[selected],
+                        saved_state=saved_state)
     content()
 
 
-@st.fragment(run_every='2s')
+def _investigation_timeline(tasks, numbers, selection_key):
+    st.subheader('Investigations')
+    if not tasks:
+        st.info('No investigations yet.')
+        return
+
+    current = [task for task in tasks if task['status'] in _ACTIVE_JOB_ICONS]
+    past = [task for task in tasks if task['status'] not in _ACTIVE_JOB_ICONS]
+    if current:
+        st.markdown('**Active work**')
+    last_day = None
+    for task in current + past:
+        status = task['status']
+        local_time = submitted_datetime(task)
+        if status not in _ACTIVE_JOB_ICONS:
+            day = local_time.date() if local_time else 'Date unavailable'
+            if day != last_day:
+                st.markdown(f"**{day.strftime('%b %d, %Y') if local_time else day}**")
+                last_day = day
+        with st.container(key=f'investigation-timeline-{task["id"]}', gap='xxsmall'):
+            title, action = st.columns([4, 1], vertical_alignment='center')
+            number = numbers[task['id']]
+            prefix = f'#{number} · ' if number is not None else ''
+            title.markdown(f"**{prefix}{escape(task['query'])}**")
+            status_label = status.replace('_', ' ').capitalize()
+            if status in _ACTIVE_JOB_ICONS:
+                status_label = f'{_ACTIVE_JOB_ICONS[status]} {status_label}'
+            stage = STAGES.get(task.get('stage')) if status == 'running' else None
+            title.caption(' · '.join(part for part in (
+                status_label, stage,
+                local_time.strftime('%I:%M %p %Z').lstrip('0') if local_time else '',
+                task.get('submitted_by_email') or task.get('actor', '')) if part))
+            if action.button('View details', icon=':material/arrow_forward:', icon_position='right',
+                             key='open_investigation_' + task['id']):
+                st.session_state[selection_key] = task['id']
+                st.rerun()
+
+
+@st.fragment
 def _publication_status(store, case_id, state_key):
     current = st.session_state[state_key]
     if current['status'] in ('pending', 'publishing'):
@@ -180,6 +359,28 @@ def _publication_status(store, case_id, state_key):
 def _review(store, case, fields, sources, latest):
     st.subheader('Review case evidence')
     st.caption('Compare findings across investigations. Choose conflicting values before approving this case for Dataset.')
+    from research_app.coverage_view import case_coverage
+    investigations, rows = case_coverage(case['investigations'])
+    active_links = [link for link in case['investigations'] if not link.get('archived_at')]
+    labels = {link['investigation_id']: (link['snapshot'].get('query') or f'Investigation {index}')
+              for index, link in enumerate(active_links, 1)}
+    coverage = {}
+    for row in rows:
+        if row['Explanation'] == 'No field coverage assessment has been saved.':
+            continue
+        row['Investigation label'] = labels[row['Investigation']]
+        coverage.setdefault(row['Field'], []).append(row)
+    if investigations:
+        incomplete = sum(item['status'] != 'complete' for item in investigations)
+        if incomplete:
+            st.info(f'{incomplete} of {len(investigations)} investigations have incomplete or unrecorded research verification. You can still review saved evidence.')
+        else:
+            st.success('Research verification is complete for all investigations.')
+        with st.expander('Research history'):
+            for item in investigations:
+                st.write(labels[item['investigation_id']] + ' · ' + item['status'].replace('_', ' ').capitalize())
+                if item['reason']:
+                    st.caption(item['reason'])
     if latest:
         state_key = f"case_publication_{case['id']}_{latest['revision']}"
         st.session_state[state_key] = latest
@@ -188,17 +389,19 @@ def _review(store, case, fields, sources, latest):
         st.info('No saved sources yet. Review becomes available when an investigation saves evidence.')
         return
     key = f"case_review_{case['id']}_{case['revision']}"
-    with st.form(key):
-        decisions = render_fields(fields, sources, mode='review', key=key, decisions=case['fields'])
-        reason = st.text_area('Review reason', key=key + ':reason',
-                              help='Explain the evidence review and any conflict resolution.')
-        submitted = st.form_submit_button('Approve & add to Dataset', type='primary')
+    with st.container(key='case_review_surface'):
+        with st.form(key):
+            decisions = render_fields(fields, sources, mode='review', key=key, decisions=case['fields'], coverage=coverage)
+            reason = st.text_area('Review reason', key=key + ':reason',
+                                  help='Explain the evidence review and any conflict resolution.')
+            submitted = st.form_submit_button('Approve & add to Dataset', type='primary')
     if submitted:
         missing = [name for name, choice in decisions.items() if choice is None]
         if missing:
             st.warning('Choose a value or evidence status for: ' + ', '.join(missing))
         else:
             revision = store.review_and_approve(case['id'], case['revision'], decisions, reason)
+            case_listing.clear()
             if latest and latest['revision'] == revision and latest['status'] == 'published':
                 st.session_state['workspace_notice'] = 'Case review is already approved.'
             else:
@@ -217,23 +420,33 @@ def _review(store, case, fields, sources, latest):
             st.write(event['reason'])
 
 
-def _sources(sources):
+def _sources(sources, fields, investigation_numbers):
     documents = deduplicate_sources(sources)
     st.subheader(f'{len(documents)} sources')
     if not documents:
         st.info('No sources have been saved for this case yet.')
+    passages = {}
+    for field in fields.values():
+        for claim in field.get('claims', []):
+            if claim.get('passage'):
+                passages.setdefault(claim['source_id'], {})[claim['passage']] = None
     for document in documents:
         source, captures = document['source'], document['captures']
         with st.container(border=True):
-            st.subheader(source.get('title') or source.get('url') or 'Saved source')
-            if source.get('url'):
-                st.link_button('Open source', source['url'])
-            st.caption(f'{len(captures)} saved captures')
-            with st.expander('Evidence captures'):
-                for source_id, capture in captures.items():
-                    st.caption('Investigation ' + source_id.split(':', 1)[0] + ' · ' + capture.get('evidence_kind', 'Saved evidence').replace('_', ' ').capitalize())
-                    if capture.get('snippet'):
-                        st.text(capture['snippet'])
+            render_source_title(st, source.get('title') or source.get('url') or 'Saved source', source.get('url'))
+            numbers = sorted({investigation_numbers[run] for source_id in captures
+                              if (run := source_id.split(':', 1)[0]) in investigation_numbers})
+            if numbers:
+                label = 'Investigation' if len(numbers) == 1 else 'Investigations'
+                st.caption(f"{label} {', '.join(f'#{number}' for number in numbers)}")
+            with st.expander('Open source text'):
+                excerpts = dict.fromkeys(passage for source_id in captures for passage in passages.get(source_id, {}))
+                if not excerpts:
+                    excerpts = dict.fromkeys(capture['snippet'] for capture in captures.values() if capture.get('snippet'))
+                for excerpt in excerpts:
+                    st.text(f'“{excerpt}”')
+                if not excerpts:
+                    st.caption('No saved excerpt is available.')
 
 
 def _queue_publication(case, revision, actor):

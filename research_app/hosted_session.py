@@ -17,7 +17,9 @@ def scoped_session_id(session_id: str, actor: str) -> str:
 
 
 @contextmanager
-def open_hosted_session(session_id: str, *, read_only=False, report_stage=None, investigation_id=None, model_endpoint=None):
+def open_hosted_session(session_id: str, *, read_only=False, report_stage=None, investigation_id=None, model_endpoint=None, research_mode='standard'):
+    if research_mode not in ('standard', 'comprehensive'):
+        raise ValueError('Choose standard or comprehensive research mode.')
     from research_app.investigation_tasks import connection as checkpoint_connection, database_configured, read_connection
     from langgraph.checkpoint.postgres import PostgresSaver
 
@@ -47,7 +49,7 @@ def open_hosted_session(session_id: str, *, read_only=False, report_stage=None, 
             def usage(kind, provider, request=None):
                 from research_app.usage_store import check_allowance, ResearchAllowanceReached
                 reserve = 20 if phase[0] == 'final_coding' else 120
-                if monotonic() - started + 100 + reserve > 600:
+                if research_mode != 'comprehensive' and monotonic() - started + 100 + reserve > 600:
                     raise ResearchAllowanceReached('Research time allowance reached. Review saved findings before continuing.')
                 reservation = check_allowance(investigation_id, kind, request, final_coding=phase[0] == 'final_coding')
                 call_id = begin_call(investigation_id, kind, provider, reservation)
@@ -62,13 +64,16 @@ def open_hosted_session(session_id: str, *, read_only=False, report_stage=None, 
                      if investigation_id else DatabricksTriage.from_environment())
             from research_app.gold_fields import GOLD_FIELDS
             fields = tuple(name for name in GOLD_FIELDS if name != 'case_id')
-            yield build_session(store, saver, model, search=search if investigation_id else None,
+            session = build_session(store, saver, model, search=search if investigation_id else None,
                 collect_sources=partial(collect_sources, volume_path=store.volume_path),
                 extract_claims=DatabricksClaimExtractor(model.endpoint, fields, usage=recorder),
                 decide_claims=DatabricksChatFieldDecisions(model.endpoint, usage=recorder), record_profile=store.record_profile,
                 coding_pass=DatabricksCodingPass(model.endpoint, usage=recorder),
                 report_stage=stage,
                 required_fields=fields)
+            if research_mode == 'comprehensive':
+                session.execution_seconds = 480
+            yield session
         finally:
             if locked:
                 connection.execute("SELECT pg_advisory_unlock(%s)", [key])

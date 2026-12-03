@@ -14,6 +14,10 @@ STAGES = {
     'extracting_claims': 'Extracting facts from sources', 'validating_claims': 'Checking facts against source passages',
     'review_next': 'Preparing search review', 'prepare_coding': 'AI coding evidence',
     'final_coding': 'Preparing findings for case Review',
+    'plan_next_queries': 'Planning the next research action',
+    'reread_sources': 'Rechecking collected evidence',
+    'verify_research': 'Verifying research coverage',
+    'verifying_research': 'Verifying research coverage',
 }
 
 
@@ -39,21 +43,32 @@ def timing_text(task, now=None):
     return ' · '.join(parts)
 
 
-def submitted_text(task):
+def submitted_datetime(task):
     created = task.get('created_at')
-    if not created:
+    return created.astimezone(ZoneInfo('America/New_York')) if created else None
+
+
+def submitted_text(task):
+    local = submitted_datetime(task)
+    if local is None:
         return ''
-    local = created.astimezone(ZoneInfo('America/New_York'))
     label = 'Linked' if task.get('status') == 'saved' else 'Submitted'
     return f"{label} {local.strftime('%b %d, %Y at %I:%M:%S %p %Z')}"
 
 
-def render_activity(task, compact=False):
+def activity_label(task):
     status = task['status']
-    label = ('Waiting for a worker to start' if status == 'queued' else
+    return ('Waiting to continue saved research' if status == 'queued' and task.get('stage') == 'continuation_pending' else
+             'Waiting for a worker to start' if status == 'queued' else
              STAGES.get(task.get('stage'), 'Investigating') if status == 'running' else
              'Ready for your review' if status == 'awaiting_review' else
-             'Investigation complete' if status == 'finished' else 'Investigation ' + status)
+             'Research pass finished' if status == 'finished' else
+             'Research incomplete' if status == 'research_incomplete' else 'Investigation ' + status)
+
+
+def render_activity(task, compact=False):
+    status = task['status']
+    label = activity_label(task)
     if compact:
         st.markdown(f'**{label}**')
         text = submitted_text(task)

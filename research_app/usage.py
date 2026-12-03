@@ -7,6 +7,32 @@ from research_app.issue_reporting import capture_error
 from research_app.investigation_tasks import database_configured
 from research_app import usage_store
 
+PAGE_SIZE = 50
+
+
+@st.cache_data(ttl=30, max_entries=2, scope='session', show_spinner=False)
+def _settings(actor):
+    return usage_store.settings(actor)
+
+
+@st.cache_data(ttl=30, max_entries=2, scope='session', show_spinner=False)
+def _prices(actor):
+    return usage_store.model_prices(actor)
+
+
+@st.cache_data(ttl=30, max_entries=16, scope='session', show_spinner=False)
+def _runs(actor, days, page):
+    return usage_store.runs(actor, days, limit=PAGE_SIZE, offset=(page - 1) * PAGE_SIZE)
+
+
+def _reset_page():
+    st.session_state['usage_page'] = 1
+
+
+def _refresh():
+    for read in (_settings, _prices, _runs):
+        read.clear()
+
 
 def cost_label(rows):
     known = sum((row['cost'] or 0) for row in rows)
@@ -36,7 +62,8 @@ def render(workspace: dict, save):
     st.caption('Your investigations and estimated costs.')
     actor = st.session_state['research_user']
     try:
-        config = usage_store.settings(actor)
+        st.button('Refresh usage', on_click=_refresh)
+        config = _settings(actor)
         st.subheader('Settings')
         st.caption('These settings apply to your new investigations. Existing investigations keep their original settings.')
         with st.form('usage_settings'):
@@ -47,10 +74,12 @@ def render(workspace: dict, save):
                     st.error('Enter a model endpoint.')
                 else:
                     usage_store.save_settings(actor, provider, endpoint)
+                    _settings.clear(actor)
+                    config = _settings(actor)
                     st.success('Settings saved for new investigations.')
         st.subheader('Model prices')
         st.caption('Set prices per million tokens. New calls save the rates used at execution; older calls without saved prices use current rates for estimates.')
-        prices = usage_store.model_prices(actor)
+        prices = _prices(actor)
         price_endpoint = st.text_input('Endpoint for pricing', value=config['model_endpoint'])
         saved_price = prices.get(price_endpoint.strip(), {})
         with st.form('model_prices'):
@@ -59,19 +88,30 @@ def render(workspace: dict, save):
             if st.form_submit_button('Save model prices'):
                 try:
                     usage_store.save_model_price(actor, price_endpoint, input_price, output_price)
-                    prices = usage_store.model_prices(actor)
+                    _prices.clear(actor)
+                    prices = _prices(actor)
                     st.success('Model prices saved.')
                 except ValueError as exc:
                     st.error(str(exc))
         st.subheader('Investigations')
-        days = st.selectbox('Period', [30, 7, 90, 365], format_func=lambda value: f'Last {value} days')
-        rows = usage_store.runs(actor, days)
-        completed = [row for row in rows if row['status'] in ('awaiting_review', 'finished', 'failed', 'interrupted')]
-        successes = sum(row['status'] in ('awaiting_review', 'finished') for row in completed)
+        days = st.selectbox('Period', [30, 7, 90, 365], format_func=lambda value: f'Last {value} days',
+                            on_change=_reset_page)
+        page = st.session_state.get('usage_page', 1)
+        rows, summary = _runs(actor, days, page)
+        pages = max(1, (summary['total'] + PAGE_SIZE - 1) // PAGE_SIZE)
+        if page > pages:
+            st.session_state['usage_page'] = pages
+            rows, summary = _runs(actor, days, pages)
+        if pages > 1:
+            st.number_input('Page', 1, pages, step=1, key='usage_page')
+        completed = summary['completed']
+        estimate = 'Unavailable'
+        if summary['exa_priced']:
+            estimate = f"${summary['exa_cost']:.4f}" + (' (partial)' if summary['exa_partial'] else '')
         a, b, c = st.columns(3)
-        a.metric('Exa search estimate', cost_label([row for row in rows if row['search_provider'] == 'Exa']))
-        b.metric('Investigations', len(rows))
-        c.metric('Success rate', f'{successes / len(completed):.0%}' if completed else 'Unavailable')
+        a.metric('Exa search estimate', estimate)
+        b.metric('Investigations', summary['total'])
+        c.metric('Success rate', f"{summary['successes'] / completed:.0%}" if completed else 'Unavailable')
         st.caption('Success means reached review or finished. In-progress investigations are excluded. Exa costs are provider estimates and may be partial; older investigations may have no recorded costs.')
         if rows:
             st.dataframe([{'Started': row['created_at'], 'Investigation': row['query'], 'Status': row['status'].replace('_', ' ').title(),

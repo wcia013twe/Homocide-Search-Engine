@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import json
 from pathlib import Path
+from time import monotonic
 
 from langgraph.types import Command
 
@@ -9,6 +10,10 @@ from research_app.audit_review import review as review_saved_run
 from research_app.research_agent import build_research_graph
 from research_app.research_review import ReviewDecision
 from research_app.search_audit import SQLiteSearchAuditStore
+
+
+class ResearchExecutionYielded(RuntimeError):
+    """A completed checkpoint is waiting for another worker execution slice."""
 
 
 @contextmanager
@@ -38,8 +43,22 @@ class ResearchSession:
     def __init__(self, graph, store, actor):
         self.graph, self.store, self.actor = graph, store, actor
         self.progress = None
+        self.execution_seconds = None
 
     def _invoke(self, value, config):
+        if self.execution_seconds is not None:
+            started = monotonic()
+            while True:
+                # Stop at a committed node boundary, never partway through a paid call.
+                self.graph.invoke(value, config, interrupt_after='*')
+                snapshot = self.graph.get_state(config)
+                if self.progress:
+                    self.progress(snapshot)
+                if not snapshot.next or any(task.interrupts for task in snapshot.tasks):
+                    return snapshot.values
+                if monotonic() - started >= self.execution_seconds:
+                    raise ResearchExecutionYielded('Saved progress; continuing this investigation in another worker slice.')
+                value = None
         if self.progress is None:
             return self.graph.invoke(value, config)
         for updates in self.graph.stream(value, config, stream_mode="updates"):
@@ -64,7 +83,9 @@ class ResearchSession:
             raise ValueError("Session belongs to another researcher.")
         return snapshot
 
-    def start(self, session_id, researcher, query, provider="Exa", *, automatic_searches=False):
+    def start(self, session_id, researcher, query, provider="Exa", *, automatic_searches=False, research_mode='standard'):
+        if research_mode not in ('standard', 'comprehensive'):
+            raise ValueError('Choose standard or comprehensive research mode.')
         config = self._config(session_id)
         if not researcher.strip():
             raise ValueError("Researcher identity is required.")
@@ -72,7 +93,7 @@ class ResearchSession:
             raise ValueError("Session exists; inspect or resume it instead of starting again.")
         self.actor[0] = researcher
         return self._invoke({"query": query, "provider": provider, "researcher": researcher,
-                             "automatic_searches": automatic_searches}, config)
+                             "automatic_searches": automatic_searches, 'research_mode': research_mode}, config)
 
     def import_search(self, session_id, researcher, run_id):
         config = self._config(session_id)
@@ -96,12 +117,26 @@ class ResearchSession:
         }, as_node="inspect_results")
         return self._invoke(None, config)
 
-    def retry(self, session_id, researcher, query, provider="Exa"):
+    def retry(self, session_id, researcher, query, provider="Exa", *, research_mode='standard'):
         """Continue saved work; never replay completed steps or decide a review."""
         config = self._config(session_id)
         if not self.graph.get_state(config).values:
-            return self.start(session_id, researcher, query, provider, automatic_searches=True)
+            return self.start(session_id, researcher, query, provider, automatic_searches=True, research_mode=research_mode)
         snapshot = self.inspect(session_id, researcher)
+        if (not snapshot.next and (snapshot.values.get('status') == 'research_incomplete'
+                or (snapshot.values.get('status') == 'ready_for_case_review'
+                    and snapshot.values.get('research_verification', {}).get('status') == 'incomplete'))
+                and snapshot.values.get('research_mode') == 'comprehensive'):
+            from datetime import datetime, timezone
+            self.graph.update_state(config, {'status': 'planning', 'budget_exhausted': '', 'planning_stalled': '',
+                'research_pass_started_at': datetime.now(timezone.utc).isoformat(),
+                'evidence_stall_searches': 0,
+                'planning_failures': [], 'planning_retry': False,
+                'continuation_history': snapshot.values.get('continuation_history', []) + [
+                    {'reason': 'Explicit researcher continuation', 'previous_stop_reason': snapshot.values.get('stop_reason')}],
+                'research_verification': {'status': 'needs_research', 'reason': 'Researcher requested continuation.'}},
+                as_node='fill_profile')
+            snapshot = self.inspect(session_id, researcher)
         if not snapshot.next or any(task.interrupts for task in snapshot.tasks):
             return snapshot.values
         self.actor[0] = researcher

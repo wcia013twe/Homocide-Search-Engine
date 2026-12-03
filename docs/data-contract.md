@@ -76,3 +76,40 @@ and search audit paths and reuses `DatabricksClaimExtractor` with a discovery
 prompt and `HR_RESEARCH_MODEL_ENDPOINT`. These are excerpt-derived leads; no full
 article fetch or incident-loop handoff is performed yet. Workspace storage retains
 the existing per-user, optimistic-revision and hosted-lifecycle limits.
+
+## Shared Search lead catalog
+
+One row in `research_leads` represents one victim death. Migration 012 exposes the following fields through `research_lead_queue`.
+
+| Field | Use on Search |
+| --- | --- |
+| `lead_id` | Stable text primary key for row selection and the Lead ID column. |
+| `victim_name` | Victim column and selected victim field. |
+| `state` | State filter. |
+| `county` | County column, filter, and map grouping within the selected state. |
+| `year` | Incident year filter. |
+| `status` | Derived from the linked case and approval of its current revision. |
+
+Selecting a row fills the victim field. Starting an investigation updates status to
+In Review. Finishing review updates it to Completed. Compute the counts from the
+filtered rows and sort by status in that order, then victim name and lead ID.
+Status colors and map geometry belong to the UI. The query box is input for
+the selected investigation.
+
+Manual cases have a null lead_id. A unique index allows a published lead to link
+to one case. The first investigation claims the lead inside the submission
+transaction. Further investigations reuse its case. Approval completes the lead;
+a later case revision awaiting approval returns it to review.
+
+Search reads available state/year pairs and the selected state/year's rows from
+Postgres with a 30-second cache. The same state/year rows supply county counts
+and the filtered table. Map fills and tooltips reflect published leads, including
+zero where a county has none. Cached map layers depend on the state, selection
+and county counts. Geometry uses the Census Bureau's 2021 1:20 million county
+cartographic boundary file, packaged by state for local rendering. Boundary
+changes after 2021 require updated geometry for those jurisdictions.
+
+The publisher keeps citations, dates and inclusion reasons in county manifests
+under `leads/`. Only the fields needed by Search enter the lead table. Exact
+batch retries preserve status and existing case links. The project skill
+`publish-iph-leads` contains the collection workflow and reusable agent prompt.

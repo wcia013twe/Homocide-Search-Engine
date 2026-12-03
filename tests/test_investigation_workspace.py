@@ -24,6 +24,19 @@ _submit_investigation()
         self.assertEqual(app.session_state['nav_page'], 'Cases')
         self.assertIn('background', app.session_state['workspace_notice'])
 
+    def test_submission_does_not_take_a_research_mode(self):
+        app = AppTest.from_string('''
+import streamlit as st
+from research_app.search import _submit_investigation
+st.session_state.update(research_user='alice', search_live_query='Example incident',
+    search_target_case='__new_case__', search_case_options=[], search_research_mode='standard')
+_submit_investigation()
+''')
+        with patch('research_app.investigation_tasks.submit', return_value='case') as submit:
+            app.run(timeout=30)
+        self.assertFalse(app.exception)
+        self.assertNotIn('research_mode', submit.call_args.args[0])
+
     def view(self, *, actor='alice', status='awaiting_review', pending=None, values=None):
         task = dict(id='run', actor='alice', query='Example incident', status=status, revision=4)
         snapshot = SimpleNamespace(values=values or {}, tasks=[SimpleNamespace(
@@ -92,8 +105,11 @@ render_live(st.session_state['task'], case_id='case')
         app, task, session = self.view(status='failed', values={
             'search_history': [{'query': 'Earlier search', 'search_run_id': 'search'}]})
         self.run_view(app, task, session)
-        self.assertTrue(any('Saved evidence is preserved' in item.value for item in app.error))
-        self.assertIn('Search 1: Earlier search', [item.label for item in app.expander])
+        self.assertTrue(any('Investigation stopped' in item.value for item in app.error))
+        self.assertIn('Investigation details', [item.label for item in app.expander])
+        self.assertFalse(app.expander[0].proto.expanded)
+        self.assertIn('Search history (1)', [item.label for item in app.expander])
+        self.assertIn('Search 1: Earlier search', app.selectbox(key='investigation_search_history_run').options)
 
     def test_failed_or_interrupted_owner_can_resume_with_revision_guard(self):
         for status in ('failed', 'interrupted'):

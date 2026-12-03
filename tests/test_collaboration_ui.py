@@ -1,4 +1,6 @@
 """Navigation and service-unavailable states need no live database."""
+from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -8,7 +10,44 @@ from unittest.mock import patch
 from streamlit.testing.v1 import AppTest
 
 
+def click_case_row(app, row):
+    # AppTest exposes the table, but has no public click method for button cells.
+    widget_id = app.dataframe[0].proto.button_click_widgets['Case']
+    states = app._tree.get_widget_states()
+    event = states.widgets.add(id=widget_id)
+    event.string_trigger_value.data = json.dumps({'row': row, 'label': app.dataframe[0].value.iloc[row]['Case']})
+    app._run(states)
+
+
 class CollaborationUITests(unittest.TestCase):
+    def test_case_library_shows_and_searches_incident_jurisdiction(self):
+        cases = [dict(id='reviewed', title='Reviewed case', gold_key='record-1', investigations=1,
+                      lead_state='GA', lead_county='Fulton County', lead_year=2022,
+                      fields={'Incident State': {'value': 'FL'},
+                              'Incident County': {'value': 'Marion County'},
+                              'Date Of Incident': {'value': '2023'}}),
+                 dict(id='legacy', title='Legacy case', gold_key='record-2', investigations=1,
+                      fields={'Incident Information_Location': {'value': 'DeLand, Florida'}}),
+                 dict(id='from-lead', title='Lead case', gold_key='record-3', investigations=1,
+                      lead_state='TX', lead_county='Travis County', lead_year=2021, fields={})]
+        with patch('research_app.cases.CaseStore.list_cases', return_value=cases) as read:
+            app = AppTest.from_string('''
+from research_app.cases import _library
+from research_app.collaboration import CaseStore
+_library(CaseStore('jurisdiction-test'))
+''', default_timeout=30).run()
+            self.assertFalse(app.exception)
+            table = app.dataframe[0].value
+            self.assertEqual(table['State'].tolist(), ['FL', 'FL', 'TX'])
+            self.assertEqual(table['County'].tolist(), ['Marion County', '', 'Travis County'])
+            self.assertEqual(table['Year'].dropna().tolist(), [2023, 2021])
+            for query in ('Marion', '2023'):
+                app.text_input[0].set_value(query).run()
+                self.assertEqual(app.dataframe[0].value['Case'].tolist(), ['Reviewed case →'])
+            app.text_input[0].set_value('Travis').run()
+            self.assertEqual(app.dataframe[0].value['Case'].tolist(), ['Lead case →'])
+            read.assert_called_once()
+
     def test_archive_selected_investigation_refreshes_workspace(self):
         tasks = [dict(id='keep', query='Real research', status='saved'),
                  dict(id='test', query='Test investigation', status='saved')]
@@ -28,7 +67,7 @@ _investigations({'id': 'case', 'revision': 7}, active=True)
             app.button(key='archive_investigation_case').click().run(timeout=30)
             self.assertFalse(app.exception)
             save.assert_called_once_with('case', 'test', 7)
-            self.assertEqual(app.selectbox(key='case_investigation_case').value, 'keep')
+            self.assertEqual(app.button(key='open_investigation_keep').label, 'View details')
             self.assertIn('removed from case review', app.session_state['workspace_notice'])
 
     def test_archive_stale_case_shows_warning_and_keeps_investigation(self):
@@ -39,6 +78,7 @@ from research_app.cases import _investigations
 st.session_state['research_user'] = 'researcher'
 _investigations({'id': 'case', 'revision': 7}, active=True)
 ''')
+        app.session_state['case_investigation_case'] = 'test'
         with patch('research_app.cases.list_case_tasks', return_value=[dict(id='test', query='Test', status='saved')]), \
              patch('research_app.investigation_detail.render_live'), \
              patch('research_app.cases.CaseStore.archive_investigation', side_effect=ConflictError('Case changed; reload.')):
@@ -46,39 +86,63 @@ _investigations({'id': 'case', 'revision': 7}, active=True)
             app.button(key='archive_investigation_case').click().run(timeout=30)
             self.assertFalse(app.exception)
             self.assertEqual(app.warning[0].value, 'Case changed; reload.')
-            self.assertEqual(app.selectbox(key='case_investigation_case').value, 'test')
+            self.assertEqual(app.session_state['case_investigation_case'], 'test')
 
-    def test_closed_filter_uses_current_approval_and_keeps_cases_openable(self):
-        cases = [dict(id='closed', title='Closed case', gold_key='record-1', revision=2, approved_revision=2,
-                      investigations=1, fields={}),
-                 dict(id='changed', title='Changed case', gold_key='record-2', revision=3, approved_revision=2,
-                      investigations=1, fields={}),
-                 dict(id='new', title='New case', gold_key='record-3', revision=0, approved_revision=None,
-                      investigations=1, fields={})]
+    def test_team_investigations_are_listed_before_opening_details(self):
+        submitted = datetime(2026, 12, 3, 6, 41, tzinfo=timezone.utc)
+        tasks = [dict(id='a', query='First investigation', status='finished', actor='one', created_at=submitted),
+                 dict(id='b', query='Second investigation', status='running', stage='collect_documents',
+                      actor='two', created_at=submitted)]
+        app = AppTest.from_string('''
+from research_app.cases import _investigations
+_investigations({'id': 'case', 'revision': 1}, active=True)
+''')
+        with patch('research_app.cases.list_case_tasks', return_value=tasks), \
+             patch('research_app.investigation_detail.render_live') as render:
+            app.run()
+            self.assertFalse(app.exception)
+            render.assert_not_called()
+            headings = [item.value for item in app.markdown]
+            self.assertLess(headings.index('**Active work**'), headings.index('**Dec 03, 2026**'))
+            self.assertTrue(any('Collecting source text' in item.value for item in app.caption))
+            self.assertEqual(len([b for b in app.button if b.label == 'View details']), 2)
+            app.button(key='open_investigation_b').click().run()
+            self.assertEqual(render.call_args.args[0]['id'], 'b')
+            app.button(key='back_investigations_case').click().run()
+            self.assertEqual(len([b for b in app.button if b.label == 'View details']), 2)
+
+    def test_case_status_filter_and_summary_match_the_table(self):
+        cases = [dict(id='published', title='Published case', gold_key='record-1', revision=2,
+                      current_published=True, research_started=True, investigations=1, fields={}),
+                 dict(id='changed', title='Changed case', gold_key='record-2', revision=3,
+                      current_published=False, research_started=True, investigations=4,
+                      running_jobs=1, queued_jobs=2,
+                      fields={'Incident Information_Location': {'value': 'DeLand, Florida'}}),
+                 dict(id='new', title='New case', gold_key='record-3', revision=0,
+                      current_published=False, research_started=False, investigations=1, fields={})]
         with patch('research_app.cases.CaseStore.list_cases', return_value=cases):
             app = AppTest.from_string('''
 import streamlit as st
 from research_app.cases import _library
 from research_app.collaboration import CaseStore
-_library(CaseStore('researcher'))
+if not st.session_state.get('case_workspace_id'):
+    _library(CaseStore('status-test'))
 ''').run()
             self.assertFalse(app.exception)
-            app.selectbox(key='case_status').select('Closed').run()
-            self.assertFalse(app.exception)
-            self.assertEqual([button.key for button in app.button if button.key and button.key.startswith('open_case_')],
-                             ['open_case_closed'])
-            app.text_input[0].set_value('record-2').run()
+            self.assertEqual(app.caption[0].value, '3 cases | 1 not started | 1 in review | 1 completed')
+            app.selectbox(key='case_status').select('Completed').run()
+            self.assertEqual(app.dataframe[0].value['Case'].tolist(), ['Published case →'])
+            self.assertEqual(app.dataframe[0].value['Investigations'].tolist(), ['1'])
+            self.assertEqual(app.caption[0].value, '1 case | 0 not started | 0 in review | 1 completed')
+            app.text_input[0].set_value('deland').run()
             self.assertTrue(any('No matching cases' in item.value for item in app.info))
-            app.selectbox(key='case_status').select('Open').run()
-            self.assertEqual([button.key for button in app.button if button.key and button.key.startswith('open_case_')],
-                             ['open_case_changed'])
-            app.text_input[0].set_value('').run()
-            self.assertEqual([button.key for button in app.button if button.key and button.key.startswith('open_case_')],
-                             ['open_case_changed', 'open_case_new'])
-            app.selectbox(key='case_status').select('Closed').run()
-            app.button(key='open_case_closed').click().run()
-            self.assertEqual(app.session_state['case_to_open'], 'closed')
-            self.assertEqual(app.session_state['nav_page'], 'Cases')
+            app.selectbox(key='case_status').select('In Review').run()
+            self.assertEqual(app.dataframe[0].value['Case'].tolist(), ['Changed case →'])
+            self.assertEqual(app.dataframe[0].value['Investigations'].tolist(), ['4 · ▶ 1 running · ◷ 2 queued'])
+            self.assertEqual(app.caption[0].value, '1 case | 0 not started | 1 in review | 0 completed')
+            self.assertIsNone(app.session_state.get('case_workspace_id'))
+            click_case_row(app, 0)
+            self.assertEqual(app.session_state['case_to_open'], 'changed')
 
     def test_new_pages_explain_missing_services(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {

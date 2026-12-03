@@ -28,6 +28,7 @@ with connection() as conn, conn.transaction():
               'evidence_search_links', 'evidence_passages', 'evidence_claims', 'evidence_field_assignments')
     for table in tables:
         conn.execute(sql.SQL('GRANT SELECT, INSERT, UPDATE ON TABLE public.{} TO {}').format(sql.Identifier(table), role))
+    conn.execute(sql.SQL('GRANT SELECT ON public.research_leads, public.research_lead_queue TO {}').format(role))
     for sequence in ('research_case_history_id_seq', 'evidence_field_assignments_sequence_id_seq'):
         conn.execute(sql.SQL('GRANT USAGE, SELECT ON SEQUENCE public.{} TO {}').format(sql.Identifier(sequence), role))
 print('Checkpoint, queue, evidence, and case migrations completed; app grants applied.')

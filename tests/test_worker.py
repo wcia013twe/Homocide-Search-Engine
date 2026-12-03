@@ -12,6 +12,78 @@ from research_app.repository import ConflictError
 
 
 class WorkerTests(unittest.TestCase):
+    def test_incomplete_retry_reopens_planning_without_replaying_saved_search(self):
+        from test_comprehensive_research import ComprehensiveResearchTests, Planner, finish as finish_plan
+        planner = Planner(finish_plan)
+        search, options = ComprehensiveResearchTests().services(planner)
+        with tempfile.TemporaryDirectory() as directory:
+            with open_session(directory, planner, search, **options) as session:
+                state = session.start('incomplete', 'alice', 'seed', automatic_searches=True, research_mode='comprehensive')
+                session.graph.update_state(session._config('incomplete'),
+                    {'status': 'research_incomplete', 'budget_exhausted': 'Prior limit'}, as_node='final_coding')
+                count = len(planner.contexts)
+            with open_session(directory, planner, search, **options) as session:
+                result = session.retry('incomplete', 'alice', 'seed', research_mode='comprehensive')
+                self.assertGreater(len(planner.contexts), count)
+                # Reopening planning cannot manufacture a targeted race investigation.
+                self.assertEqual(result['status'], 'ready_for_case_review')
+                self.assertEqual(result['research_verification']['status'], 'incomplete')
+                self.assertIn('race', result['research_verification']['unaddressed_fields'])
+                self.assertEqual(result['search_history'], state['search_history'])
+                self.assertFalse(result['budget_exhausted'])
+        search.assert_called_once()
+
+    def test_execution_slice_resumes_saved_nodes_without_repeating_search(self):
+        from research_app.research_session import ResearchExecutionYielded
+        search = Mock(return_value=SearchResponse('exa', 'seed', {}, {}, ()))
+        with tempfile.TemporaryDirectory() as directory:
+            with open_session(directory, lambda *args: {}, search) as session:
+                session.execution_seconds = 0
+                with self.assertRaises(ResearchExecutionYielded):
+                    session.start('sliced', 'alice', 'seed', automatic_searches=True, research_mode='comprehensive')
+                self.assertTrue(session.inspect('sliced', 'alice').next)
+                self.assertEqual(session.inspect('sliced', 'alice').values['research_mode'], 'comprehensive')
+            for _ in range(10):
+                with open_session(directory, lambda *args: {}, search) as session:
+                    session.execution_seconds = 0
+                    try:
+                        state = session.retry('sliced', 'alice', 'seed', research_mode='comprehensive')
+                    except ResearchExecutionYielded:
+                        continue
+                    self.assertFalse(session.inspect('sliced', 'alice').next)
+                    break
+            else:
+                self.fail('Checkpointed investigation did not reach completion')
+        search.assert_called_once()
+
+    def test_slice_finish_atomically_enqueues_same_investigation(self):
+        from research_app.worker import finish
+        conn = Mock()
+        conn.transaction.return_value.__enter__ = Mock()
+        conn.transaction.return_value.__exit__ = Mock()
+        command = dict(id='slice-one', investigation_id='incident', actor='alice')
+        finish(conn, command, 'queued')
+        statements = conn.execute.call_args_list
+        insert = next(call for call in statements if 'INSERT INTO investigation_commands' in call.args[0])
+        self.assertEqual(insert.args[1][1:3], ['incident', 'alice'])
+        self.assertEqual(insert.args[1][3].obj, {'action': 'retry'})
+        self.assertIn('ON CONFLICT', insert.args[0])
+        self.assertTrue(any('execution_yield' in str(call) for call in statements))
+
+    def test_comprehensive_yield_is_queued_not_finished(self):
+        from research_app.research_session import ResearchExecutionYielded
+        task = dict(id='incident', actor='alice', query='seed', research_mode='comprehensive')
+        snapshot = SimpleNamespace(values={'researcher': 'alice'}, next=('discover',), tasks=[])
+        with patch('research_app.worker.tasks.get_task', return_value=task), \
+             patch('research_app.worker.open_hosted_session') as opened, \
+             patch('research_app.worker.persist_progress', return_value=snapshot.values), \
+             patch('research_app.collaboration.CaseStore'):
+            session = opened.return_value.__enter__.return_value
+            session.start.side_effect = ResearchExecutionYielded()
+            session.inspect.return_value = snapshot
+            self.assertEqual(execute(dict(kind='start', actor='alice', investigation_id='incident', payload={})), 'queued')
+            self.assertEqual(opened.call_args.kwargs['research_mode'], 'comprehensive')
+
     def test_status_only_checkpoints_do_not_register_unchanged_evidence(self):
         from copy import deepcopy
         task = {'id': 'incident', 'actor': 'alice', 'query': 'seed'}
@@ -51,7 +123,7 @@ class WorkerTests(unittest.TestCase):
                 dispatch.assert_not_called()
 
     def test_recovery_enqueue_accepts_failed_and_interrupted_owners(self):
-        for status in ('failed', 'interrupted'):
+        for status in ('failed', 'interrupted', 'research_incomplete'):
             with self.subTest(status=status), patch('research_app.investigation_tasks.connection') as connection, \
                  patch('research_app.investigation_tasks.dispatch') as dispatch:
                 conn = connection.return_value.__enter__.return_value

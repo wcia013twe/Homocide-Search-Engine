@@ -17,7 +17,7 @@ def render_fields(fields, sources, mode='live', key='evidence', compact=False, d
         _render_fields(populated, fields, sources, mode, key, compact)
     else:
         st.caption('No coded findings yet. Fields appear as evidence is reviewed.')
-    if missing:
+    if missing and not compact:
         with st.expander(f'Uncoded fields ({len(missing)})'):
             _render_fields(missing, fields, sources, mode, key, compact)
 
@@ -29,10 +29,11 @@ def _render_fields(names, fields, sources, mode, key, compact, decisions=None, c
         if not isinstance(field, dict):
             field = {'value': field}
         editable = decisions is not None and name in GOLD_FIELDS and name != 'case_id'
+        inline_sources = editable or (mode == 'live' and compact)
         field_label = name.replace('_', ' · ')
-        if editable:
+        if inline_sources:
             st.markdown('**' + field_label + '**')
-            if name in EXCERPT_REQUIRED_FIELDS:
+            if editable and name in EXCERPT_REQUIRED_FIELDS:
                 st.caption('A quoted excerpt is required for a reported value.')
             right = st.container()
         else:
@@ -57,7 +58,8 @@ def _render_fields(names, fields, sources, mode, key, compact, decisions=None, c
             if conflicting:
                 st.caption('Conflicting reported values retained')
             source_panel = (st.container(key=f'review-sources-{key}-{name}').expander(
-                'Sources', expanded=conflicting) if editable else st.container())
+                'Sources', expanded=conflicting) if inline_sources and (editable or groups or field.get('evidence'))
+                else st.container())
             with source_panel:
                 if editable and not groups:
                     st.caption('No supporting sources found.')
@@ -65,7 +67,7 @@ def _render_fields(names, fields, sources, mode, key, compact, decisions=None, c
                     subject = group['subject_id'].replace('_', ' ')
                     source_count = group['source_count']
                     source_summary = f"{source_count} distinct source{'s' if source_count != 1 else ''}"
-                    if editable:
+                    if inline_sources:
                         if index:
                             st.divider()
                         st.markdown(f"**{group['value']} · {subject}**")
@@ -76,46 +78,51 @@ def _render_fields(names, fields, sources, mode, key, compact, decisions=None, c
                         metadata = source['source'] or {}
                         label = metadata.get('title') or metadata.get('url') or source['source_id']
                         source_button = ('Selected · ' if source['selected'] else '') + label
-                        with (st.container(gap='xxsmall') if editable else st.popover(
+                        with (st.container(gap='xxsmall') if inline_sources else st.popover(
                                 source_button, key=f"{key}:{name}:{index}:{source['document_id']}")):
                             source_info = excerpt_info = st
-                            if editable and any(claim.get('passage') for claim in source['claims']):
+                            if inline_sources and any(claim.get('passage') for claim in source['claims']):
                                 source_info, excerpt_info = st.columns([2, 3])
-                            if editable:
-                                _source_title(source_info, label, metadata.get('url'))
+                            if inline_sources:
+                                render_source_title(source_info, label, metadata.get('url'))
+                                if not editable and source['selected']:
+                                    source_info.caption('Selected in this investigation')
                             elif metadata.get('url'):
                                 st.write(metadata['url'])
                             for claim in source['claims']:
                                 capture = source['captures'].get(claim['source_id']) or {}
-                                if not editable:
+                                if not inline_sources:
                                     st.caption(capture.get('evidence_kind', 'Evidence capture'))
                                 if claim.get('inferred'):
                                     excerpt_info.caption('Value inferred from source')
                                 if claim.get('passage'):
                                     passage = claim['passage']
-                                    excerpt_info.text(f'“{passage}”' if editable else passage)
-                                elif not editable:
+                                    excerpt_info.text(f'“{passage}”' if inline_sources else passage)
+                                elif not inline_sources:
                                     st.text('Supporting passage unavailable')
                                 if claim.get('normalized_value') and claim['normalized_value'] != claim['value']:
                                     excerpt_info.caption('Original reported value: ' + str(claim['value']))
                                 locator = claim.get('locator')
                                 if locator:
                                     excerpt_info.caption(f"Locator: {locator}")
-                                if not editable:
+                                if not inline_sources:
                                     st.caption('Claim: ' + claim['claim_id'])
                             if not source['source']:
                                 st.caption('Source metadata unavailable; saved claim retained.')
-                    if editable:
+                    if inline_sources:
                         st.caption(f"{source_count} supporting source{'s' if source_count != 1 else ''}")
                 if not editable and not groups and field.get('evidence'):
                     st.caption('Checked sources')
                     for source_id in field['evidence']:
                         source = sources.get(source_id, {})
                         label = source.get('title') or source.get('url') or source_id
-                        with st.popover(label, key=f'{key}:{name}:checked:{source_id}'):
-                            st.caption('Checked source · no selected supporting claim')
-                            st.write(source.get('url', ''))
-                            st.text(source.get('text') or source.get('snippet') or 'Saved capture is available in the document artifact.')
+                        if inline_sources:
+                            render_source_title(st, label, source.get('url'))
+                        else:
+                            with st.popover(label, key=f'{key}:{name}:checked:{source_id}'):
+                                st.caption('Checked source · no selected supporting claim')
+                                st.write(source.get('url', ''))
+                                st.text(source.get('text') or source.get('snippet') or 'Saved capture is available in the document artifact.')
                 if editable:
                     choices[name] = _review_choice(name, groups, decisions.get(name), key, decision_slot)
                 elif research:
@@ -133,7 +140,7 @@ def _render_fields(names, fields, sources, mode, key, compact, decisions=None, c
     return choices
 
 
-def _source_title(container, label, url):
+def render_source_title(container, label, url):
     if url and url.lower().startswith(('https://', 'http://')):
         container.html(
             f'<a style="color: var(--st-primary-color, #16756b); text-decoration: underline;" '

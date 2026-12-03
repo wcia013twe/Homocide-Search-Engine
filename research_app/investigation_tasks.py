@@ -16,7 +16,8 @@ from research_app.repository import ConflictError
 # included in wall time, but excluded from queue and worker time.
 TASK_TIMING = '''SELECT t.*, timing.* FROM investigation_tasks t
     LEFT JOIN LATERAL (
-        SELECT min(finished_at) FILTER (WHERE kind IN ('start','resume') AND status='succeeded') AS first_review_at,
+        SELECT min(finished_at) FILTER (WHERE kind IN ('start','resume') AND status='succeeded'
+            AND coalesce(payload->>'execution_yield','false') <> 'true') AS first_review_at,
             max(finished_at) AS last_finished_at,
             coalesce(sum(extract(epoch FROM coalesce(finished_at,now())-started_at))
                 FILTER (WHERE started_at IS NOT NULL),0)::double precision AS worker_seconds,
@@ -60,7 +61,7 @@ _read_pool_lock = Lock()
 
 
 @lru_cache(maxsize=4)
-def _read_pool(endpoint, host, database, user):
+def _read_pool(endpoint, host, database, user, options):
     import psycopg
     from psycopg.rows import dict_row
     from psycopg_pool import ConnectionPool
@@ -74,7 +75,7 @@ def _read_pool(endpoint, host, database, user):
 
     pool = ConnectionPool(connection_class=LakebaseConnection,
         kwargs=dict(host=host, dbname=database, user=user, sslmode='require',
-                    autocommit=True, row_factory=dict_row, connect_timeout=10, prepare_threshold=0),
+                    autocommit=True, row_factory=dict_row, connect_timeout=10, prepare_threshold=0, options=options),
         min_size=0, max_size=4, timeout=30, max_idle=300, max_lifetime=3300,
         check=ConnectionPool.check_connection, open=True)
     atexit.register(pool.close)
@@ -82,12 +83,12 @@ def _read_pool(endpoint, host, database, user):
 
 
 def read_connection():
-    """Lease independent read connections; execution locks keep dedicated sessions."""
+    """Lease short autocommit operations; execution locks keep dedicated sessions."""
     endpoint = os.environ.get('HR_LAKEBASE_ENDPOINT')
     if not endpoint:
         return connection(prepare_threshold=0)
     with _read_pool_lock:
-        pool = _read_pool(endpoint, os.environ['PGHOST'], os.environ['PGDATABASE'], os.environ['PGUSER'])
+        pool = _read_pool(endpoint, os.environ['PGHOST'], os.environ['PGDATABASE'], os.environ['PGUSER'], os.environ.get('PGOPTIONS', ''))
     return pool.connection()
 
 
@@ -100,21 +101,42 @@ def setup():
         conn.execute(Path(__file__).resolve().parents[1].joinpath('sql/postgres/005_usage.sql').read_text())
         conn.execute(Path(__file__).resolve().parents[1].joinpath('sql/postgres/006_model_prices.sql').read_text())
         conn.execute(Path(__file__).resolve().parents[1].joinpath('sql/postgres/009_usage_reservations.sql').read_text())
+        conn.execute(Path(__file__).resolve().parents[1].joinpath('sql/postgres/010_research_mode.sql').read_text())
 
 
-def submit(task, target_case=None):
+def submit(task, target_case=None, *, lead_id=None):
     if not task['actor'].strip() or not task['query'].strip():
         raise ValueError('Researcher and incident query are required.')
+    if lead_id is not None and target_case is not None:
+        raise ValueError('Specify a lead or an existing case.')
     from research_app.usage_store import settings
     config = settings(task['actor'])
     if not config['model_endpoint']:
         raise ValueError('Set a model endpoint on the Usage page before starting an investigation.')
     with connection() as conn, conn.transaction():
-        conn.execute('INSERT INTO investigation_tasks (id, actor, query, search_provider, model_endpoint) VALUES (%s, %s, %s, %s, %s)',
-                     [task['id'], task['actor'], task['query'].strip(), config['search_provider'], config['model_endpoint']])
+        if lead_id is not None:
+            lead = conn.execute('SELECT victim_name FROM research_leads WHERE lead_id=%s FOR UPDATE',
+                                [lead_id]).fetchone()
+            if lead is None:
+                raise ValueError('Lead not found.')
+            linked = conn.execute('SELECT id FROM research_cases WHERE lead_id=%s', [lead_id]).fetchone()
+            target_case = linked['id'] if linked else None
+            previous = conn.execute('''SELECT t.actor, t.query, i.case_id FROM investigation_tasks t
+                JOIN research_case_investigations i ON i.investigation_id=t.id WHERE t.id=%s''',
+                [task['id']]).fetchone()
+            if previous:
+                if (previous['case_id'], previous['actor'], previous['query']) != (
+                        target_case, task['actor'], task['query'].strip()):
+                    raise ValueError('Investigation ID already used for another submission.')
+                return target_case
+        conn.execute('INSERT INTO investigation_tasks (id, actor, query, search_provider, model_endpoint, research_mode) VALUES (%s, %s, %s, %s, %s, %s)',
+                     [task['id'], task['actor'], task['query'].strip(), config['search_provider'], config['model_endpoint'], 'comprehensive'])
         from research_app.collaboration import CaseStore
         case_id = CaseStore(task['actor'])._link_snapshot(conn, task, {}, target_case,
             'Investigation submitted for this case')
+        if lead_id is not None and target_case is None:
+            conn.execute('UPDATE research_cases SET lead_id=%s,title=%s WHERE id=%s',
+                         [lead_id, lead['victim_name'], case_id])
         conn.execute('''INSERT INTO investigation_commands(id,investigation_id,actor,kind,payload)
             VALUES (%s,%s,%s,'start',%s)''', [str(uuid4()), task['id'], task['actor'], Jsonb({'submitted_by_email': task.get('submitted_by_email', task['actor'])})])
     dispatch()
@@ -132,7 +154,7 @@ def enqueue(investigation_id, actor, kind, payload=None, expected_revision=None,
         if expected_revision is not None and task['revision'] != expected_revision:
             raise ConflictError('Investigation changed. Reload before submitting review.')
         recovering = kind == 'resume' and payload == {'action': 'retry'}
-        allowed = ('failed', 'interrupted') if recovering else ('awaiting_review',)
+        allowed = ('failed', 'interrupted', 'research_incomplete') if recovering else ('awaiting_review',)
         if task['status'] not in allowed:
             raise ConflictError('Investigation is not stopped.' if recovering else 'Investigation is not awaiting review.')
         if conn.execute("SELECT 1 FROM investigation_commands WHERE investigation_id=%s AND status IN ('queued','running')", [investigation_id]).fetchone():
@@ -187,7 +209,8 @@ def list_case_tasks(case_id):
                 coalesce((SELECT c.payload->>'submitted_by_email' FROM investigation_commands c
                     WHERE c.investigation_id=i.investigation_id AND c.kind='start' LIMIT 1),t.actor,i.owner) AS submitted_by_email,
                 coalesce(t.query,i.snapshot->>'query','Saved investigation') AS query,
-                coalesce(t.status,'saved') AS status, coalesce(t.created_at,i.linked_at) AS created_at
+                coalesce(t.status,'saved') AS status, coalesce(t.created_at,i.linked_at) AS created_at,
+                (to_jsonb(i)->>'investigation_number')::integer AS investigation_number
             FROM research_case_investigations i LEFT JOIN timed t ON t.id=i.investigation_id
             WHERE i.case_id=%s AND i.archived_at IS NULL ORDER BY coalesce(t.created_at,i.linked_at) DESC, i.investigation_id DESC''', [case_id]).fetchall()
 
