@@ -6,6 +6,7 @@ import streamlit as st
 from research_app.issue_reporting import capture_error
 
 from research_app.collaboration import CaseStore
+from research_app.evidence import ADDITIONAL_DETAIL_FIELD, detail_key
 from research_app.investigation_progress import STAGES, submitted_datetime
 from research_app.evidence_groups import case_evidence, deduplicate_sources
 from research_app.evidence_view import render_fields, render_source_title
@@ -390,17 +391,15 @@ def _review(store, case, fields, sources, latest):
         return
     key = f"case_review_{case['id']}_{case['revision']}"
     with st.container(key='case_review_surface'):
-        with st.form(key):
-            decisions = render_fields(fields, sources, mode='review', key=key, decisions=case['fields'], coverage=coverage)
-            reason = st.text_area('Review reason', key=key + ':reason',
-                                  help='Explain the evidence review and any conflict resolution.')
-            submitted = st.form_submit_button('Approve & add to Dataset', type='primary')
+        decisions = render_fields(fields, sources, mode='review', key=key, decisions=case['fields'], coverage=coverage)
+        _additional_details(active_links, key)
+        submitted = st.button('Approve & add to Dataset', type='primary', key=key + ':approve')
     if submitted:
         missing = [name for name, choice in decisions.items() if choice is None]
         if missing:
-            st.warning('Choose a value or evidence status for: ' + ', '.join(missing))
+            st.warning('Choose or enter an answer for: ' + ', '.join(missing))
         else:
-            revision = store.review_and_approve(case['id'], case['revision'], decisions, reason)
+            revision = store.review_and_approve(case['id'], case['revision'], decisions)
             case_listing.clear()
             if latest and latest['revision'] == revision and latest['status'] == 'published':
                 st.session_state['workspace_notice'] = 'Case review is already approved.'
@@ -418,6 +417,28 @@ def _review(store, case, fields, sources, latest):
         for event in case['history']:
             st.write(f"Revision {event['revision']} · {event['action']} · {event['actor']}")
             st.write(event['reason'])
+
+
+def _additional_details(links, key):
+    st.subheader('Additional Details')
+    seen = set()
+    for link in links:
+        snapshot = link['snapshot']
+        for claim in snapshot.get('extracted_claims', []):
+            if claim.get('field') != ADDITIONAL_DETAIL_FIELD:
+                continue
+            source = snapshot.get('sources', {}).get(claim['source_id'])
+            if not source or not claim.get('passage') or detail_key(claim) in seen:
+                continue
+            seen.add(detail_key(claim))
+            with st.container(horizontal=True, vertical_alignment='center', gap='small'):
+                st.html(f"<ul style='margin:0'><li>{escape(claim['value'])}</li></ul>", width='content')
+                with st.popover('Source', key=f"{key}:detail:{link['investigation_id']}:{claim['claim_id']}"):
+                    render_source_title(st, source.get('title') or source.get('url') or 'Saved source',
+                                        source.get('url'))
+                    st.text(claim['passage'])
+    if not seen:
+        st.caption('No additional details have been saved.')
 
 
 def _sources(sources, fields, investigation_numbers):

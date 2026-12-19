@@ -234,6 +234,20 @@ class CollaborationDatabaseTests(unittest.TestCase):
             self.assertEqual(latest['passage_id'], state['profile']['victim_1.age']['claims'][0]['passage_id'])
 
 
+    def test_typed_review_answer_is_stored_without_attributing_a_claim(self):
+        decisions = self.decisions()
+        decisions['Victim Age'] = {'value': '48', 'status': 'Reported', 'claim_ids': [],
+                                  'source_ids': [], 'manual': True}
+        case = self.alice.get(self.case_id)
+        self.alice.review_and_approve(self.case_id, case['revision'], decisions, 'Reviewed and corrected age.')
+        saved = self.alice.get(self.case_id)['fields']['Victim Age']
+        published = self.alice.publications()[0]['snapshot']['fields']['Victim Age']
+        for field in (saved, published):
+            self.assertEqual(field['value'], '48')
+            self.assertTrue(field['manual'])
+            self.assertFalse(field['claim_ids'])
+            self.assertFalse(field['source_ids'])
+
     def decisions(self):
         return {name: {'status': 'Reported' if name == 'Victim Age' else 'Not Reported',
                        'value': '47' if name == 'Victim Age' else None,

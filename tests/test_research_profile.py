@@ -131,19 +131,29 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(set(fill_question(self.claim)["criteria"]), {"fill", "leave_empty"})
 
     def test_real_graph_fills_and_proposes_collection_and_remaining_gaps(self):
+        from research_app.evidence import source_record
+        url = 'https://example.invalid/news'
+        passage = 'She tutored classmates on weekends.'
+        sources = {'news': source_record('news', url=url, evidence_kind='full_text',
+                                         text=f'{self.sources["news"]["text"]} {passage}')}
         search = Mock(return_value=SearchResponse("exa", "seed", {}, {}, (
-            SearchResult("Report", "https://example.invalid/news", self.sources["news"]["text"]),)))
+            SearchResult("Report", url, sources["news"]["text"]),)))
         triage = Mock(return_value={"assessments": [{"result_rank": 1, "label": "candidate_evidence", "reason": "Incident lead", "duplicate_of_rank": None}], "next_queries": []})
         def extract(seed, sources):
-            return [{**self.claim, "source_id": next(iter(sources))}]
+            return [{**self.claim, "source_id": next(iter(sources))},
+                    {**self.claim, "claim_id": "detail", "field": "additional_detail",
+                     "value": passage, "passage": passage}]
         decisions = Mock(return_value={"answers": {"age": answer()}})
         graph = build_research_graph(search=search, triage=triage, extract_claims=extract,
-                                     collect_sources=lambda *args, **kwargs: self.sources,
+                                     collect_sources=lambda *args, **kwargs: sources,
                                      decide_claims=decisions, required_fields=("age", "city"))
         state = graph.invoke({"query": "seed"})
         self.assertEqual(state["profile"]["age"]["value"], "47")
         self.assertEqual(state["triage"]["next_queries"], [])
         self.assertEqual(state["field_decisions"][0]["claims"][0]["value"], "47")
+        self.assertNotIn("additional_detail", state["profile"])
+        self.assertEqual([claim["claim_id"] for claim in state["extracted_claims"]], ["age", "detail"])
+        self.assertEqual([claim["claim_id"] for claim in decisions.call_args.args[1]], ["age"])
         search.assert_called_once()
 
     def test_complete_profile_has_no_confirmation_search(self):
@@ -221,6 +231,26 @@ class ChatFieldDecisionTests(unittest.TestCase):
 
 
 class ClaimExtractionTests(unittest.TestCase):
+    @patch('research_app.model_request.requests.post')
+    def test_additional_details_use_exact_passages_and_skip_prior_duplicates(self, post):
+        from research_app.research_profile import DatabricksClaimExtractor
+        first = 'Maya tutored classmates.'
+        second = 'Her sister said Maya hoped to become a teacher.'
+        claims = [dict(subject_id='victim_1', field='additional_detail', value=value, passage_id='p0')
+                  for value in (first.upper(), second)]
+        post.return_value.json.return_value = {'choices': [{'finish_reason': 'stop', 'message': {
+            'content': json.dumps({'claims': claims})}}]}
+        client = Mock()
+        client.config.host = 'https://workspace.example'
+        with patch('databricks.sdk.WorkspaceClient', return_value=client):
+            extractor = DatabricksClaimExtractor('endpoint', ['age'])
+            result = extractor.extract_new('seed', {'s': {'text': f'{first} {second}'}}, {},
+                                           existing_details=[{'value': first}])
+        request = post.call_args.kwargs['json']
+        self.assertIn('family lives', request['messages'][0]['content'])
+        self.assertEqual(json.loads(request['messages'][1]['content'])['existing_details'], [first])
+        self.assertEqual([(claim['value'], claim['passage']) for claim in result], [(second, f'{first} {second}')])
+
     @patch('research_app.model_request.requests.post')
     def test_empty_candidate_is_repaired_before_field_validation(self, post):
         from research_app.research_profile import DatabricksClaimExtractor

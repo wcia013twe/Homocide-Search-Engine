@@ -7,7 +7,7 @@ from typing import Callable, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from research_app.evidence import source_record, attributed_claim
+from research_app.evidence import ADDITIONAL_DETAIL_FIELD, source_record, attributed_claim
 from research_app.providers import search_web
 from research_app.search_provider import SearchResponse
 
@@ -313,7 +313,8 @@ def build_research_graph(
                   if source.get('evidence_kind') != 'search_excerpt'}
         if usable:
             contextual = getattr(type(extract_claims), 'extract_new', None)
-            extracted = (contextual(extract_claims, seed, usable, state.get('profile', {}))
+            extracted = (contextual(extract_claims, seed, usable, state.get('profile', {}),
+                                    existing_details=[c for c in claims if c['field'] == ADDITIONAL_DETAIL_FIELD])
                          if contextual else extract_claims(seed, usable))
             claims.extend(attributed_claim(c, usable) for c in extracted)
         issues = [issue for issue in state.get('extraction_issues', []) if issue.get('source_id') not in usable]
@@ -338,14 +339,15 @@ def build_research_graph(
         if report_stage is not None:
             report_stage('validating_claims')
         from research_app.evidence_registry import identity
-        new_claims = [c for c in claims if c['source_id'] in changed]
+        coded_candidates = [c for c in claims if c['field'] != ADDITIONAL_DETAIL_FIELD]
+        new_claims = [c for c in coded_candidates if c['source_id'] in changed]
         affected = {(c['subject_id'], c['field']) for c in new_claims}
         outdated = any(c.get('rubric_version') != FILL_RUBRIC_VERSION
                        for field in state.get('profile', {}).values() for c in field.get('claims', []))
-        old_subjects = {c['subject_id'] for c in claims if c['source_id'] not in changed}
+        old_subjects = {c['subject_id'] for c in coded_candidates if c['source_id'] not in changed}
         ambiguous_identity = outdated or any(c['subject_id'] not in old_subjects or 'identity' in c['field'].lower()
                                             for c in new_claims)
-        candidates = [c for c in claims if ambiguous_identity or (c['subject_id'], c['field']) in affected] if changed or outdated else []
+        candidates = [c for c in coded_candidates if ambiguous_identity or (c['subject_id'], c['field']) in affected] if changed or outdated else []
         cache = dict(state.get('validation_cache', {}))
         relevant_profile = {key: field for key, field in state.get('profile', {}).items()
                             if ambiguous_identity or any(c['claim_id'] in {x['claim_id'] for x in candidates}
@@ -530,10 +532,11 @@ def build_research_graph(
         if report_stage is not None:
             report_stage('extracting_claims')
         focused = getattr(type(extract_claims), 'extract_fields', None)
-        extracted = (focused(extract_claims, state.get('seed_query', state['query']), selected,
-                             state.get('profile', {}), plan['target_fields']) if focused else
-                     extract_claims(state.get('seed_query', state['query']), selected))
         claims = {c['claim_id']: c for c in state.get('extracted_claims', [])}
+        extracted = (focused(extract_claims, state.get('seed_query', state['query']), selected,
+                             state.get('profile', {}), plan['target_fields'],
+                             existing_details=[c for c in claims.values() if c['field'] == ADDITIONAL_DETAIL_FIELD]) if focused else
+                     extract_claims(state.get('seed_query', state['query']), selected))
         for candidate in extracted:
             claim = attributed_claim(candidate, selected)
             claims[claim['claim_id']] = claim

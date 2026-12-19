@@ -96,7 +96,7 @@ def execute(command):
         saved_evidence = None
         def progress(snapshot):
             nonlocal saved_evidence
-            evidence = tuple(snapshot.values.get(name) for name in ('sources', 'profile', 'field_decisions'))
+            evidence = tuple(snapshot.values.get(name) for name in ('sources', 'profile', 'field_decisions', 'extracted_claims'))
             if evidence != saved_evidence:
                 persist_progress(task['id'], actor, snapshot)
                 saved_evidence = evidence

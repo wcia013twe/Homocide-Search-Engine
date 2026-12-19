@@ -1,4 +1,5 @@
 """One compact field/value/source presentation for every evidence entry point."""
+from datetime import date
 from html import escape
 
 import streamlit as st
@@ -50,6 +51,8 @@ def _render_fields(names, fields, sources, mode, key, compact, decisions=None, c
                 st.caption('Research: ' + ' · '.join(concerns))
             if not editable:
                 st.write(field.get('value') if field.get('value') is not None else 'Not coded')
+                if field.get('manual'):
+                    st.caption('Entered by reviewer')
                 if mode == 'live' or not compact or field.get('status') or field.get('value') is not None:
                     st.caption(('Conflicting' if conflicting else 'Supported' if groups else 'Missing or unclear')
                                if mode == 'live' else field.get('status') or 'Published')
@@ -63,16 +66,15 @@ def _render_fields(names, fields, sources, mode, key, compact, decisions=None, c
             with source_panel:
                 if editable and not groups:
                     st.caption('No supporting sources found.')
-                for index, group in enumerate(groups):
-                    subject = group['subject_id'].replace('_', ' ')
+                for index, (group, group_label) in enumerate(zip(groups, _group_labels(groups))):
                     source_count = group['source_count']
                     source_summary = f"{source_count} distinct source{'s' if source_count != 1 else ''}"
                     if inline_sources:
                         if index:
                             st.divider()
-                        st.markdown(f"**{group['value']} · {subject}**")
+                        st.markdown(f"**{group_label}**")
                     else:
-                        st.write(f"{group['value']} · {subject}")
+                        st.write(group_label)
                         st.caption(source_summary)
                     for source in group['sources']:
                         metadata = source['source'] or {}
@@ -159,35 +161,90 @@ def _has_conflict(groups):
     return any(len(values) > 1 for values in subjects.values())
 
 
+def _group_labels(groups):
+    distinguish_subjects = len({group['subject_id'] for group in groups}) > 1
+    return [
+        f"{group['value']} · {group['subject_id'].replace('_', ' ')}" if distinguish_subjects
+        else str(group['value'])
+        for group in groups
+    ]
+
+
 def _review_choice(name, groups, saved, key, decision_slot):
     from research_app.coding_review import _value_key
-    options, labels = [], []
+    options, labels = [], _group_labels(groups)
     for group in groups:
         claims = [claim for source in group['sources'] for claim in source['claims']]
         options.append({'value': group['value'], 'status': 'Reported',
                         'claim_ids': [claim['claim_id'] for claim in claims],
                         'source_ids': list(dict.fromkeys(claim['source_id'] for claim in claims))})
-        labels.append(str(group['value']) + ' · ' + group['subject_id'].replace('_', ' '))
     if not groups:
         options.append({'value': None, 'status': 'Not Reported', 'claim_ids': [], 'source_ids': []})
         labels.append('Not Reported')
     options.append({'value': None, 'status': 'Unclear', 'claim_ids': [], 'source_ids': []})
     labels.append('Unclear')
+    manual_index = None
+    if name not in EXCERPT_REQUIRED_FIELDS:
+        manual_index = len(options)
+        labels.append('Enter a different answer')
     index = None
     if saved:
-        index = next((i for i, option in enumerate(options) if option['status'] == saved['status']
-                      and _value_key(option['value']) == _value_key(saved.get('value'))), None)
+        if saved.get('manual'):
+            index = manual_index
+        else:
+            matches = [i for i, option in enumerate(options) if option['status'] == saved['status']
+                       and _value_key(option['value']) == _value_key(saved.get('value'))]
+            selected_claims = set(saved.get('claim_ids', []))
+            if len(matches) == 1:
+                index = matches[0]
+            else:
+                index = next((i for i in matches if selected_claims.intersection(options[i]['claim_ids'])), None)
     elif len(groups) == 1:
         index = 0
     selected = decision_slot.radio(
-        name.replace('_', ' · '), range(len(options)), format_func=lambda i: labels[i],
+        name.replace('_', ' · '), range(len(labels)), format_func=lambda i: labels[i],
         index=index, key=f'{key}:choice:{name}', horizontal=len(groups) <= 1,
         label_visibility='collapsed')
     if selected is None:
         return None
+    if selected == manual_index:
+        previous = saved['value'] if saved and saved.get('manual') else ''
+        typed = _manual_answer(decision_slot, name, previous, f'{key}:typed:{name}')
+        decision_slot.caption('Reviewer-entered')
+        return {'value': typed, 'status': 'Reported', 'claim_ids': [], 'source_ids': [], 'manual': True} if typed else None
     choice = options[selected]
     # Reopening a review keeps the saved evidence selection as well as its value.
     if saved and index == selected:
         choice = {**choice, 'claim_ids': list(saved.get('claim_ids', [])),
                   'source_ids': list(saved.get('source_ids', saved.get('evidence', [])))}
     return choice
+
+
+def _manual_answer(container, name, previous, key):
+    label = 'Typed answer for ' + name.replace('_', ' · ')
+    options = {'label_visibility': 'collapsed', 'key': key}
+    if name in ('Date Of Incident', 'Date Of Death'):
+        year = (int(previous) or None) if len(previous) == 4 and previous.isascii() and previous.isdecimal() else None
+        try:
+            parsed = date.fromisoformat(previous)
+        except ValueError:
+            parsed = None
+        legacy = previous if not year and not parsed else ''
+        if legacy:
+            container.caption(f'Saved date: {legacy}')
+        if container.checkbox('Year only', value=year is not None, key=f'{key}:year_only'):
+            value = container.number_input('Year', min_value=1, max_value=9999, step=1,
+                                           value=year or (parsed.year if parsed else None),
+                                           key=f'{key}:year', placeholder='Enter year')
+            return f'{value:04d}' if value is not None else legacy
+        value = container.date_input(label, value=parsed, min_value=date.min, max_value=date.max,
+                                     format='YYYY-MM-DD', **options)
+        return value.isoformat() if value is not None else legacy
+    if name in ('Victim Age', 'Offender Age'):
+        age = int(previous) if previous.isdecimal() else None
+        legacy = previous if age is None else ''
+        if legacy:
+            container.caption(f'Saved age: {legacy}')
+        value = container.number_input(label, min_value=0, value=age, step=1, placeholder='Enter age', **options)
+        return str(value) if value is not None else legacy
+    return container.text_input(label, value=previous, placeholder='Enter your answer', **options).strip()

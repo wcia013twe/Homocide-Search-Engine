@@ -45,10 +45,12 @@ class EvidenceGroupingTests(unittest.TestCase):
 
     def test_versions_count_as_one_document_and_subjects_stay_separate(self):
         claims = [{'claim_id': 'a', 'source_id': 'v1', 'value': '32', 'subject_id': 'victim_1'},
-                  {'claim_id': 'b', 'source_id': 'v2', 'value': '32', 'subject_id': 'victim_1'},
+                  {'claim_id': 'b', 'source_id': 'v2', 'value': '32', 'subject_id': 'victim'},
                   {'claim_id': 'c', 'source_id': 'v1', 'value': '32', 'subject_id': 'victim_2'}]
         groups = group_field_sources(claims, {'v1': {'document_id': 'doc'}, 'v2': {'document_id': 'doc'}})
         self.assertEqual([g['source_count'] for g in groups], [1, 1])
+        self.assertEqual([g['subject_id'] for g in groups], ['victim_1', 'victim_2'])
+        self.assertEqual([c['subject_id'] for c in groups[0]['sources'][0]['claims']], ['victim_1', 'victim'])
         self.assertEqual(len(groups[0]['sources'][0]['captures']), 2)
 
     def test_scoped_ids_and_reassignment_retain_original_evidence(self):

@@ -165,21 +165,78 @@ from research_app.evidence_groups import case_evidence
 from research_app.evidence_view import render_fields
 links = [{'investigation_id': 'run', 'snapshot': {
     'sources': {'src': {'title': 'Fictional report', 'document_id': 'document'}},
-    'profile': {'victim_1.age': {'claims': [
-        {'claim_id': 'claim', 'source_id': 'src', 'value': '47', 'passage': 'Age 47'}]}}
+    'profile': {
+        'victim_1.age': {'claims': [
+            {'claim_id': 'claim', 'source_id': 'src', 'subject_id': 'victim_1',
+             'value': '47', 'passage': 'Age 47'}]},
+        'victim.age': {'claims': [
+            {'claim_id': 'legacy', 'source_id': 'src', 'subject_id': 'victim',
+             'value': '47', 'passage': 'She was 47'}]},
+        'victim_1.first_name': {'claims': [
+            {'claim_id': 'first', 'source_id': 'src', 'subject_id': 'victim_1', 'value': 'Jamie'}]},
+        'victim_2.first_name': {'claims': [
+            {'claim_id': 'second', 'source_id': 'src', 'subject_id': 'victim_2', 'value': 'Jamie'}]},
+    }
 }}]
 fields, sources = case_evidence(links)
-with st.form('review'):
-    decisions = render_fields(fields, sources, mode='review', key='case', decisions={})
-    if st.form_submit_button('Save'):
-        st.session_state['saved'] = decisions
+decisions = render_fields(fields, sources, mode='review', key='case', decisions={})
+if st.button('Save'):
+    st.session_state['saved'] = decisions
 ''', default_timeout=30).run()
         app.button[0].click().run()
         self.assertFalse(app.exception)
         saved = app.session_state['saved']['Victim Age']
-        self.assertEqual(saved['claim_ids'], ['run:claim'])
+        self.assertEqual(saved['claim_ids'], ['run:claim', 'run:legacy'])
         self.assertEqual(saved['source_ids'], ['run:src'])
         self.assertEqual(saved['value'], '47')
+        self.assertNotIn('case:typed:Victim Age', [item.key for item in app.number_input])
+        radio = app.radio(key='case:choice:Victim Age')
+        self.assertEqual(radio.options, ['47', 'Unclear', 'Enter a different answer'])
+        self.assertEqual(app.radio(key='case:choice:Victim Name_First').options[:2],
+                         ['Jamie · victim 1', 'Jamie · victim 2'])
+        radio.set_value(radio.options.index('Enter a different answer')).run()
+        app.number_input(key='case:typed:Victim Age').set_value(48)
+        app.button[0].click().run()
+        self.assertFalse(app.exception)
+        self.assertEqual(app.session_state['saved']['Victim Age'], {
+            'value': '48', 'status': 'Reported', 'claim_ids': [], 'source_ids': [], 'manual': True,
+        })
+
+    def test_case_review_shows_additional_details_and_approval_without_reason_input(self):
+        app = AppTest.from_string('''
+import streamlit as st
+from unittest.mock import patch
+from research_app.cases import _review
+source = {'url': 'https://example.com/report', 'title': 'Fictional report'}
+detail = {'claim_id': 'first', 'field': 'additional_detail', 'source_id': 's',
+          'value': 'Maya volunteered at the library.',
+          'passage': 'Maya volunteered at the local library every Saturday.'}
+snapshot = {'sources': {'s': source}, 'extracted_claims': [detail, {**detail, 'claim_id': 'duplicate'}]}
+case = {'id': 'case', 'revision': 1, 'fields': {}, 'history': [], 'investigations': [
+    {'investigation_id': 'run', 'snapshot': snapshot},
+    {'investigation_id': 'old', 'archived_at': 'archived', 'snapshot': {
+        'sources': {'s': source}, 'extracted_claims': [{**detail, 'value': 'Archived detail.'}]}},
+]}
+class Store:
+    actor = 'researcher'
+
+    def review_and_approve(self, case_id, revision, decisions):
+        st.session_state['approved'] = (case_id, revision)
+        return revision
+
+with patch('research_app.cases._queue_publication'), patch('research_app.cases.render_fields', return_value={}):
+    _review(Store(), case, {}, {'run:s': source}, None)
+''').run()
+        self.assertFalse(app.exception)
+        self.assertIn('Additional Details', [item.value for item in app.subheader])
+        html = [item.proto.body for item in app.get('html')]
+        self.assertEqual(sum('Maya volunteered at the library.' in item for item in html), 1)
+        self.assertFalse(any('Archived detail.' in item for item in html))
+        self.assertIn('Maya volunteered at the local library every Saturday.', [item.value for item in app.text])
+        self.assertNotIn('Review reason', [item.label for item in app.text_area])
+        app.button(key='case_review_case_1:approve').click().run()
+        self.assertFalse(app.exception)
+        self.assertEqual(app.session_state['approved'], ('case', 1))
 
     def test_review_preserves_saved_checked_sources_without_a_picker(self):
         app = AppTest.from_string('''

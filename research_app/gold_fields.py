@@ -1,4 +1,5 @@
 """Shared field contract inspected from the existing homicide_gold table."""
+from research_app.evidence import canonical_subject_id
 
 INCIDENT_STATE = 'Incident State'
 INCIDENT_COUNTY = 'Incident County'
@@ -27,6 +28,7 @@ def gold_field(name):
     person = {'age': 'Age', 'gender': 'Gender', 'race': 'Race', 'ethnicity': 'Ethnicity',
               'first_name': 'Name_First', 'last_name': 'Name_Last'}
     if separator and field in person:
+        subject = canonical_subject_id(subject)
         if subject.startswith('victim_'):
             return 'Victim ' + person[field]
         if subject.startswith('offender_'):

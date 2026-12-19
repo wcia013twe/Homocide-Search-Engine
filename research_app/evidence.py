@@ -1,5 +1,20 @@
 """Shared evidence dictionaries; offsets use Python character indices, end exclusive."""
 from hashlib import sha256
+import unicodedata
+
+
+ADDITIONAL_DETAIL_FIELD = 'additional_detail'
+
+
+def canonical_subject_id(subject_id):
+    if subject_id in ('victim', 'offender'):
+        return f'{subject_id}_1'
+    return subject_id
+
+
+def detail_key(claim):
+    statement = unicodedata.normalize('NFKC', claim['value']).casefold()
+    return ' '.join(statement.split()).rstrip('.')
 
 
 def source_record(source_id, *, url, text, title=None, publisher=None,

@@ -2,6 +2,7 @@
 from copy import deepcopy
 
 from research_app.coding_review import _value_key, normalized_value, claim_value
+from research_app.evidence import canonical_subject_id
 
 
 def group_field_sources(claims, sources, selected_claim_ids=()):
@@ -12,7 +13,8 @@ def group_field_sources(claims, sources, selected_claim_ids=()):
         value, source_id = claim_value(claim), claim['source_id']
         source_record = sources.get(source_id)
         document_id = source_identity(source_id, source_record or {})
-        key = (claim.get('subject_id', 'incident'), _value_key(normalized_value(value)))
+        subject = canonical_subject_id(claim.get('subject_id', 'incident'))
+        key = (subject, _value_key(normalized_value(value)))
         group = groups.setdefault(key, {'value': value, 'subject_id': key[0], 'sources': {}})
         source = group['sources'].setdefault(document_id, {
             'source_id': source_id, 'document_id': document_id, 'source': source_record,

@@ -13,6 +13,7 @@ from research_app.gold_fields import (
     GOLD_FIELDS, CODEBOOK_VERSION, EXCERPT_REQUIRED_FIELDS, INCIDENT_COUNTY, INCIDENT_STATE, JURISDICTION_FIELDS,
 )
 from research_app.coding_review import apply_coding_review
+from research_app.evidence import canonical_subject_id
 from research_app.evidence_groups import case_evidence
 from research_app.jurisdiction import state_code
 
@@ -309,7 +310,7 @@ class CaseStore:
             case = self._locked_case(conn, case_id, expected_revision)
             return self._approve_locked(conn, case, reason)
 
-    def review_and_approve(self, case_id, expected_revision, decisions, reason):
+    def review_and_approve(self, case_id, expected_revision, decisions, reason='Approved case review for Dataset'):
         """Save one complete case review and its approval in the same transaction."""
         if not reason.strip():
             raise ValueError('Approval requires a reason.')
@@ -324,8 +325,11 @@ class CaseStore:
                 if choice['status'] == 'Reported' and (not isinstance(choice['value'], str) or not choice['value'].strip()):
                     raise ValueError('Reported fields require a text value: ' + name + '.')
                 proposed = {key: deepcopy(choice[key]) for key in ('value', 'status', 'claim_ids', 'source_ids')}
+                if 'manual' in choice:
+                    proposed['manual'] = choice['manual']
                 previous = case['fields'].get(name, {})
-                same = all(previous.get(key) == proposed[key] for key in ('value', 'status')) and all(
+                same = previous.get('manual', False) == proposed.get('manual', False) and all(
+                    previous.get(key) == proposed[key] for key in ('value', 'status')) and all(
                     set(previous.get(key, previous.get('evidence', []) if key == 'source_ids' else [])) == set(proposed[key])
                     for key in ('claim_ids', 'source_ids'))
                 fields[name] = {**proposed, 'reason': (previous.get('reason') if same else None) or reason.strip(),
@@ -348,7 +352,7 @@ class CaseStore:
         projected, sources = case_evidence(links, case['fields'])
         for role, extra in (('Victim', {'NatureOfDeath'}),
                             ('Offender', {'If Offender Died By Suicide, What Weapon method Was Used?'})):
-            subjects = {c.get('subject_id', 'incident')
+            subjects = {canonical_subject_id(c['subject_id'])
                 for name, choice in case['fields'].items()
                 if (name.startswith(role + ' ') or name in extra) and choice.get('status') == 'Reported'
                 for c in projected.get(name, {}).get('claims', [])
@@ -361,7 +365,8 @@ class CaseStore:
             {'reason': reason.strip(), 'codebook_version': CODEBOOK_VERSION,
              'fields': {key: {**value, 'source_ids': value.get('source_ids', value.get('evidence', []))}
                         for key, value in review_fields.items()}}, tuple(review_fields),
-            excerpt_required_fields=EXCERPT_REQUIRED_FIELDS, allow_unreferenced_uncertainty=True)
+            excerpt_required_fields=EXCERPT_REQUIRED_FIELDS, allow_unreferenced_uncertainty=True,
+            allow_manual_answers=True)
         coded = validated['coded_fields']
         state_field = coded.get(INCIDENT_STATE, {})
         county_field = coded.get(INCIDENT_COUNTY, {})

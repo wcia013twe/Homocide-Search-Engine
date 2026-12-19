@@ -159,7 +159,8 @@ def prepare_coding_review(profile, sources, required_fields=()):
 
 
 def apply_coding_review(profile, sources, decision, required_fields=(), *,
-                        excerpt_required_fields=(), allow_unreferenced_uncertainty=False):
+                        excerpt_required_fields=(), allow_unreferenced_uncertainty=False,
+                        allow_manual_answers=False):
     """Validate a complete review; retain every original competing source assertion."""
     if not isinstance(decision, dict) or not isinstance(decision.get("reason"), str) or not decision["reason"].strip():
         raise ValueError("Coding review requires a reason.")
@@ -180,6 +181,7 @@ def apply_coding_review(profile, sources, decision, required_fields=(), *,
             raise ValueError("Coding decisions must be objects.")
         status, value = selected.get("status"), selected.get("value")
         reason = selected.get("reason")
+        manual = selected.get("manual", False)
         claim_ids, source_ids = selected.get("claim_ids", []), selected.get("source_ids", [])
         if (status not in {"Reported", "Not Reported", "Unclear"}
                 or not isinstance(reason, str) or not reason.strip()
@@ -190,9 +192,13 @@ def apply_coding_review(profile, sources, decision, required_fields=(), *,
         available = {c["claim_id"]: c for c in claims}
         if not set(claim_ids) <= set(available) or not set(source_ids) <= set(sources):
             raise ValueError("Coding references must belong to the field and collected sources.")
+        if manual is not False and (manual is not True or not allow_manual_answers
+                or status != "Reported" or not isinstance(value, str) or not value.strip()
+                or claim_ids or source_ids):
+            raise ValueError(f"{name} has an invalid reviewer-entered answer.")
         if status == "Reported":
-            if value is None or not claim_ids or any(not equivalent(claim_value(available[i]), value)
-                    and not equivalent(available[i]['value'], value) for i in claim_ids):
+            if not manual and (value is None or not claim_ids or any(not equivalent(claim_value(available[i]), value)
+                    and not equivalent(available[i]['value'], value) for i in claim_ids)):
                 raise ValueError("Reported values require matching supporting claims.")
             if name in excerpt_required_fields and not any(
                     (available[i].get("passage") or "").strip() for i in claim_ids):
@@ -210,6 +216,8 @@ def apply_coding_review(profile, sources, decision, required_fields=(), *,
                        "claim_ids": list(claim_ids), "source_ids": list(source_ids),
                        "reason": reason.strip(), "claims": deepcopy(claims),
                        "codebook_version": codebook_version}
+        if manual:
+            coded[name]["manual"] = True
     return {"coded_fields": coded,
             "coding_review": {"reason": decision["reason"].strip(),
                               "before": deepcopy(profile), "after": deepcopy(coded),

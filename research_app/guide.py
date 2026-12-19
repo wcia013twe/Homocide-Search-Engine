@@ -25,8 +25,8 @@ def render(workspace: dict, save):
         st.markdown('''
 1. Open **Cases** and select a case from the library. Filter **Case status** to **Open** or **Closed**. Closed cases have an approved current revision, appear grey, and remain openable.
 2. **Investigations** lists all team runs, with running work first. Select **New investigation** to add research to this case.
-3. In **Review**, compare findings across investigations, select conflicting values, and mark missing fields with their evidence status and checked sources.
-4. Enter a review reason and select **Approve & add to Dataset**. The complete review saves atomically and queues the Dataset update. This is the only case approval action.
+3. In **Review**, compare findings across investigations and select a value or evidence status. To correct a field, select **Enter a different answer**. Pick a date, select **Year only** if that is all you know, or enter a whole number for an age. Other fields accept text. The review records corrections as reviewer-entered.
+4. Check **Additional Details** for source-backed context outside the Dataset fields. Select **Source** beside a detail to see the supporting excerpt. Select **Approve & add to Dataset** to save the case review and queue the Dataset update.
 5. **Sources** lists deduplicated documents and retains their saved captures. Use **Retry Dataset update** if an approved update needs another attempt.
 ''')
         st.caption('Contributions preserve original findings and advance the case revision. New contributions need a new approval. A stale draft must be reviewed again against the current revision.')
