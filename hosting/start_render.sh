@@ -11,4 +11,4 @@ if [[ ! -r /etc/secrets/secrets.toml ]]; then
     exit 1
 fi
 ln -sfn /etc/secrets/secrets.toml .streamlit/secrets.toml
-exec streamlit run app.py --server.address 0.0.0.0 --server.port "${PORT:?}"
+exec python -m research_app.web_server --server.address 0.0.0.0 --server.port "${PORT:?}"

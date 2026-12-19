@@ -42,6 +42,7 @@ def configure():
 
 if __name__ == '__main__':
     configure()
-    print('Local app uses shared Databricks research data: http://localhost:8501', flush=True)
-    subprocess.run([sys.executable, '-m', 'streamlit', 'run', 'app.py',
-                    '--server.address', '127.0.0.1', '--server.port', '8501'], check=True)
+    port = os.environ.get('HR_LOCAL_PORT', '8501')
+    print(f'Local app uses shared Databricks research data: http://localhost:{port}', flush=True)
+    subprocess.run([sys.executable, '-m', 'research_app.web_server',
+                    '--server.address', '127.0.0.1', '--server.port', port], check=True)

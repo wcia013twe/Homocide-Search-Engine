@@ -82,13 +82,27 @@ def _read_pool(endpoint, host, database, user, options):
     return pool
 
 
-def read_connection():
-    """Lease short autocommit operations; execution locks keep dedicated sessions."""
+def _configured_read_pool():
     endpoint = os.environ.get('HR_LAKEBASE_ENDPOINT')
     if not endpoint:
-        return connection(prepare_threshold=0)
+        return None
     with _read_pool_lock:
-        pool = _read_pool(endpoint, os.environ['PGHOST'], os.environ['PGDATABASE'], os.environ['PGUSER'], os.environ.get('PGOPTIONS', ''))
+        return _read_pool(endpoint, os.environ['PGHOST'], os.environ['PGDATABASE'],
+                          os.environ['PGUSER'], os.environ.get('PGOPTIONS', ''))
+
+
+def warm_lakebase_pool():
+    """Start one connection on the pool's background worker before serving requests."""
+    pool = _configured_read_pool()
+    if pool is not None:
+        pool.resize(min_size=1, max_size=pool.max_size)
+
+
+def read_connection():
+    """Lease short autocommit operations; execution locks keep dedicated sessions."""
+    pool = _configured_read_pool()
+    if pool is None:
+        return connection(prepare_threshold=0)
     return pool.connection()
 
 
