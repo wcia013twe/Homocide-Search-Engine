@@ -168,6 +168,36 @@ class EvidenceRegistryDatabaseTests(unittest.TestCase):
             self.assertEqual(conn.execute('SELECT count(*) AS n FROM evidence_claims').fetchone()['n'], 2)
             self.assertEqual(conn.execute('SELECT count(*) AS n FROM evidence_documents').fetchone()['n'], 1)
 
+    def test_batch_annotations_keep_reused_source_and_claim_ids_in_their_investigations(self):
+        from research_app.evidence_registry import annotate_states, reassign_claim
+        from research_app.investigation_tasks import connection
+
+        original = self.state(self.directory.name)
+        other = deepcopy(original)
+        source_id = next(iter(original['sources']))
+        other['sources'][source_id].update(url='https://example.com/other-report', final_url='https://example.com/other-report')
+        first = self.persist(original, 'first')
+        second = self.persist(other, 'second')
+        self.assertNotEqual(first['sources'][source_id]['version_id'], second['sources'][source_id]['version_id'])
+        second_claim = second['profile']['victim_1.age']['claims'][0]
+        latest = reassign_claim('second', second_claim['claim_id'], 'Victim Age', actor='alice',
+                                reason='Review mapping', expected_assignment_id=second_claim['assignment_id'])
+        snapshots = {'first': original, 'second': other, 'empty': {}}
+        with connection() as conn:
+            tracked = Mock(wraps=conn)
+            annotated = annotate_states(snapshots, conn=tracked)
+            self.assertEqual(tracked.execute.call_count, 2)
+            tracked.pipeline.assert_called_once_with()
+
+        for key, saved in (('first', first), ('second', second)):
+            self.assertEqual(annotated[key]['sources'][source_id]['version_id'], saved['sources'][source_id]['version_id'])
+            claim = annotated[key]['profile']['victim_1.age']['claims'][0]
+            expected = saved['profile']['victim_1.age']['claims'][0]
+            self.assertEqual(claim['registry_claim_id'], expected['registry_claim_id'])
+            self.assertEqual(claim['assignment_id'], latest if key == 'second' else expected['assignment_id'])
+            self.assertNotIn('assignment_id', snapshots[key]['profile']['victim_1.age']['claims'][0])
+        self.assertEqual(annotated['empty'], {})
+
     def test_unrelated_document_batches_can_sync_concurrently(self):
         from concurrent.futures import ThreadPoolExecutor
         from threading import Barrier

@@ -70,7 +70,7 @@ class DatasetTests(unittest.TestCase):
         table.start()
         self.addCleanup(table.stop)
         # Only the connection boundary changes; all application queries run in SQL.
-        connection = patch.object(GoldStore, '_connection', self.connection)
+        connection = patch.object(GoldStore, '_read_connection', self.connection)
         connection.start()
         self.addCleanup(connection.stop)
         self.store = GoldStore()

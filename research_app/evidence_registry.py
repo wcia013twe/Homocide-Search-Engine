@@ -229,29 +229,38 @@ def reassign_claim(investigation_id, claim_id, field_key, *, actor, reason,
 
 def annotate_state(investigation_id, state, *, conn=None):
     """Read registry references without advancing a graph or changing an interrupt."""
-    result = deepcopy(state)
-    if not result.get('sources'):
-        return result
+    return annotate_states({investigation_id: state}, conn=conn)[investigation_id]
+
+
+def annotate_states(states, *, conn=None):
+    """Refresh saved evidence references for a batch keyed by investigation ID."""
+    investigation_ids = [key for key, state in states.items() if state.get('sources')]
+    if not investigation_ids:
+        return deepcopy(states)
     if conn is None:
         with read_connection() as owned:
-            return annotate_state(investigation_id, result, conn=owned)
-    rows = conn.execute('''SELECT a.source_id,v.version_id,d.id AS document_key,d.document_id
-        FROM evidence_source_aliases a JOIN evidence_document_versions v USING(version_id)
-        JOIN evidence_documents d ON d.id=v.document_key WHERE a.investigation_id=%s''',
-        [investigation_id]).fetchall()
-    for row in rows:
-        source = result['sources'].get(row['source_id'])
+            return annotate_states(states, conn=owned)
+
+    with conn.pipeline():
+        sources = conn.execute('''SELECT a.investigation_id,a.source_id,v.version_id,d.id AS document_key,d.document_id
+            FROM evidence_source_aliases a JOIN evidence_document_versions v USING(version_id)
+            JOIN evidence_documents d ON d.id=v.document_key WHERE a.investigation_id=ANY(%s)''', [investigation_ids])
+        claims = conn.execute('''SELECT c.investigation_id,c.claim_id,c.id AS registry_claim_id,c.passage_id,a.assignment_id,a.field_key
+            FROM evidence_claims c LEFT JOIN LATERAL
+            (SELECT assignment_id,field_key FROM evidence_field_assignments WHERE claim_key=c.id
+             ORDER BY sequence_id DESC LIMIT 1) a ON TRUE
+            WHERE c.investigation_id=ANY(%s)''', [investigation_ids])
+
+    result = deepcopy(states)
+    for row in sources.fetchall():
+        source = result[row['investigation_id']]['sources'].get(row['source_id'])
         if source is not None:
             source.update({key: row[key] for key in ('version_id', 'document_key', 'document_id')})
-    claims = conn.execute('''SELECT c.claim_id,c.id AS registry_claim_id,c.passage_id,a.assignment_id,a.field_key
-        FROM evidence_claims c LEFT JOIN LATERAL
-        (SELECT assignment_id,field_key FROM evidence_field_assignments WHERE claim_key=c.id
-         ORDER BY sequence_id DESC LIMIT 1) a ON TRUE
-        WHERE c.investigation_id=%s''', [investigation_id]).fetchall()
-    by_id = {row['claim_id']: row for row in claims}
-    for _, claim in _claims(result):
-        row = by_id.get(claim['claim_id'])
-        if row:
-            claim.update({key: row[key] for key in ('registry_claim_id', 'passage_id', 'assignment_id')})
-            claim['assigned_field'] = row['field_key']
+    by_id = {(row['investigation_id'], row['claim_id']): row for row in claims.fetchall()}
+    for investigation_id in investigation_ids:
+        for _, claim in _claims(result[investigation_id]):
+            row = by_id.get((investigation_id, claim['claim_id']))
+            if row:
+                claim.update({key: row[key] for key in ('registry_claim_id', 'passage_id', 'assignment_id')})
+                claim['assigned_field'] = row['field_key']
     return result

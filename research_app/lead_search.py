@@ -21,32 +21,50 @@ PAGE_SIZE = 50
 @st.cache_data(ttl=300, max_entries=1, show_spinner=False)
 def _available_scopes():
     with investigation_tasks.read_connection() as conn:
-        return conn.execute("SELECT DISTINCT state, year FROM research_leads ORDER BY state, year DESC").fetchall()
-
-
-@st.cache_data(ttl=30, max_entries=64, show_spinner=False)
-def _county_totals(state, year):
-    with investigation_tasks.read_connection() as conn:
         return conn.execute("""
-            SELECT county, status, count(*) AS total
-            FROM research_lead_queue WHERE state = %s AND year = %s
-            GROUP BY county, status
-        """, (state, year)).fetchall()
+            SELECT state, year, array_agg(DISTINCT county ORDER BY county) AS counties
+            FROM research_leads GROUP BY state, year ORDER BY state, year DESC
+        """).fetchall()
 
 
 @st.cache_data(ttl=30, max_entries=128, show_spinner=False)
-def _lead_page(state, year, county, page):
+def _lead_page(state, year, county, page, *, show_map=False):
     county_filter = "AND county = %s" if county != ALL else ""
     filters = (state, year, county) if county_filter else (state, year)
+    # The map shows totals for the full state and year, even when the table is filtered by county.
+    county_totals = """, (
+        SELECT coalesce(jsonb_object_agg(county, total), '{}'::jsonb)
+        FROM (SELECT county, count(*) AS total FROM research_leads
+              WHERE state = %s AND year = %s GROUP BY county) counts
+    ) AS county_counts""" if show_map else ""
+    offset = (page - 1) * PAGE_SIZE
+    parameters = (*filters, offset, state, year) if show_map else (*filters, offset)
     with investigation_tasks.read_connection() as conn:
         return conn.execute(f"""
-            SELECT lead_id AS "Lead", victim_name AS "Victim", county AS "County",
-                   status AS "Status", case_id
-            FROM research_lead_queue WHERE state = %s AND year = %s {county_filter}
-            ORDER BY CASE status WHEN 'Not Started' THEN 0 WHEN 'In Review' THEN 1 ELSE 2 END,
-                     lower(victim_name), lead_id
-            LIMIT %s OFFSET %s
-        """, (*filters, PAGE_SIZE, (page - 1) * PAGE_SIZE)).fetchall()
+            WITH matching AS (
+                SELECT lead_id, victim_name, county, status, case_id,
+                       CASE status WHEN 'Not Started' THEN 0 WHEN 'In Review' THEN 1 ELSE 2 END AS status_order
+                FROM research_lead_queue WHERE state = %s AND year = %s {county_filter}
+            ), stats AS (
+                SELECT count(*) AS total,
+                       count(*) FILTER (WHERE status = 'Not Started') AS not_started,
+                       count(*) FILTER (WHERE status = 'In Review') AS in_review,
+                       count(*) FILTER (WHERE status = 'Completed') AS completed
+                FROM matching
+            ), ranked AS (
+                SELECT lead_id AS "Lead", victim_name AS "Victim", county AS "County",
+                       status AS "Status", case_id, status_order
+                FROM matching ORDER BY status_order, lower(victim_name), lead_id
+                LIMIT {PAGE_SIZE} OFFSET (
+                    SELECT least(%s, greatest(total - 1, 0) / {PAGE_SIZE} * {PAGE_SIZE}) FROM stats
+                )
+            )
+            SELECT stats.*,
+                   (SELECT jsonb_agg(to_jsonb(ranked) - 'status_order'
+                                    ORDER BY status_order, lower("Victim"), "Lead") FROM ranked) AS leads
+                   {county_totals}
+            FROM stats
+        """, parameters).fetchone()
 
 
 def _reset_page():
@@ -103,7 +121,6 @@ def _submit_query(active, state, year, query_key):
         capture_error(exc, "leads.submit")
         st.session_state["lead_search_error"] = "Unable to submit the investigation. Check the case library before retrying."
         return
-    _county_totals.clear(state, year)
     _lead_page.clear()
     case_listing.clear()
     st.session_state["case_investigation_" + case_id] = task_id
@@ -125,32 +142,29 @@ def render(workspace, save):
                                 key="lead_state", on_change=_reset_page)
     years = [row["year"] for row in scopes if row["state"] == state]
     year = year_col.selectbox("Year", years, key="lead_year", on_change=_reset_page)
-    summary = _county_totals(state, year)
-    county_counts = {}
-    for row in summary:
-        county_counts[row["county"]] = county_counts.get(row["county"], 0) + row["total"]
-    names = sorted(set(_county_names(state)) | county_counts.keys())
+    published_counties = next(row["counties"] for row in scopes if row["state"] == state and row["year"] == year)
+    names = sorted(set(_county_names(state)).union(published_counties))
     county = county_col.selectbox("County", [ALL, *names], key="lead_county", on_change=_reset_page)
-    totals = {status: 0 for status in STATUS_COLORS}
-    for row in summary:
-        if county == ALL or row["county"] == county:
-            totals[row["status"]] += row["total"]
-    total = sum(totals.values())
-    counts = [f"{count} {status.lower()}" for status, count in totals.items()]
-    st.caption(f"{total} leads | " + " | ".join(counts))
-    map_col, lead_col = st.columns([1, 1.35])
-    with map_col:
-        st.markdown("**County map**")
-        st.pydeck_chart(_map_deck(state, county, county_counts), key="lead_map", on_select=_select_county,
-                        selection_mode="single-object", height=275)
+
+    page = st.session_state.get("lead_page", 1)
+    results = _lead_page(state, year, county, page, show_map=st.session_state.get("lead_show_map", False))
+    pages = max(1, (results["total"] + PAGE_SIZE - 1) // PAGE_SIZE)
+    if page > pages:
+        st.session_state.lead_page = pages
+    st.caption(f'{results["total"]} leads | {results["not_started"]} not started | '
+               f'{results["in_review"]} in review | {results["completed"]} completed')
+
+    show_map = st.toggle("Show county map", key="lead_show_map")
+    if show_map:
+        lead_col, map_col = st.columns([1.35, 1])
+    else:
+        lead_col = st.container()
     active = None
     with lead_col:
         st.markdown("**Leads**")
-        pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
-        if st.session_state.get("lead_page", 1) > pages:
-            st.session_state.lead_page = pages
-        page = st.number_input("Page", 1, pages, step=1, key="lead_page") if pages > 1 else 1
-        ranked = _lead_page(state, year, county, page) if total else []
+        if pages > 1:
+            st.number_input("Page", 1, pages, step=1, key="lead_page")
+        ranked = results["leads"]
         if ranked:
             table = pd.DataFrame(ranked, columns=["Victim", "Status", "County", "Lead"]).style.map(
                 lambda status: f"color: {STATUS_COLORS[status]}", subset=["Status"]
@@ -165,6 +179,11 @@ def render(workspace, save):
                 active = ranked[selected[0]]
         else:
             st.info("No matching leads.")
+
+    if show_map:
+        with map_col:
+            st.pydeck_chart(_map_deck(state, county, results["county_counts"]), key="lead_map", on_select=_select_county,
+                            selection_mode="single-object", height=275)
 
     name_col, query_col = st.columns([1, 2.5])
     if active and active["case_id"]:

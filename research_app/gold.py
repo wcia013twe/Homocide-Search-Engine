@@ -39,12 +39,15 @@ class GoldStore:
     def _connection(self):
         return SearchAuditStore.from_environment()._connection()
 
+    def _read_connection(self):
+        return SearchAuditStore.from_environment().read_connection()
+
     def browse(self, offset=0, *, state=None, year=None, query=''):
         """Read a page, matching count, and year choices in one warehouse request."""
         if type(offset) is not int or offset < 0:
             raise ValueError('Invalid page offset.')
         where, values = _record_filters(state, year, query)
-        with self._connection() as conn, conn.cursor() as cursor:
+        with self._read_connection() as conn, conn.cursor() as cursor:
             cursor.execute(f'''WITH matching AS (SELECT * FROM {TABLE}{where}),
                 page AS (SELECT *, 1 AS _page_present FROM matching ORDER BY case_id LIMIT 100 OFFSET {offset}),
                 stats AS (SELECT count(*) AS _record_total FROM matching),
@@ -62,7 +65,7 @@ class GoldStore:
         if type(offset) is not int or offset < 0:
             raise ValueError('Invalid page offset.')
         where, values = _record_filters(state, year, query)
-        with self._connection() as conn:
+        with self._read_connection() as conn:
             with conn.cursor() as cursor:
                 cursor.execute(f'SELECT * FROM {TABLE}{where} ORDER BY case_id LIMIT 100 OFFSET {offset}', values)
                 names = [item[0] for item in cursor.description]
@@ -70,7 +73,7 @@ class GoldStore:
 
     def count_records(self, *, state=None, year=None, query=''):
         where, values = _record_filters(state, year, query)
-        with self._connection() as conn:
+        with self._read_connection() as conn:
             with conn.cursor() as cursor:
                 cursor.execute(f'SELECT count(*) FROM {TABLE}{where}', values)
                 return cursor.fetchone()[0]
@@ -79,12 +82,12 @@ class GoldStore:
         """Read all matching golden rows, independently of browse pagination."""
         where, values = _record_filters(state, year, query)
         columns = ', '.join(f'`{field}`' for field in GOLD_FIELDS)
-        with self._connection() as conn, conn.cursor() as cursor:
+        with self._read_connection() as conn, conn.cursor() as cursor:
             cursor.execute(f'SELECT {columns} FROM {TABLE}{where} ORDER BY case_id', values)
             return [dict(zip(GOLD_FIELDS, row)) for row in cursor.fetchall()]
 
     def incident_years(self):
-        with self._connection() as conn:
+        with self._read_connection() as conn:
             with conn.cursor() as cursor:
                 cursor.execute(f"SELECT DISTINCT {INCIDENT_YEAR} AS year FROM {TABLE} WHERE {INCIDENT_YEAR} <> '' ORDER BY year DESC")
                 return [row[0] for row in cursor.fetchall()]

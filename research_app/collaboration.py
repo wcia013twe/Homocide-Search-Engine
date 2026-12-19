@@ -19,10 +19,13 @@ from research_app.jurisdiction import state_code
 
 
 def _annotate_links(links, conn):
-    from research_app.evidence_registry import annotate_state
-    for link in links:
-        if any(source.get('version_id') for source in link['snapshot'].get('sources', {}).values()):
-            link['snapshot'] = annotate_state(link['investigation_id'], link['snapshot'], conn=conn)
+    from research_app.evidence_registry import annotate_states
+
+    registered = {link['investigation_id']: link for link in links
+                  if any(source.get('version_id') for source in link['snapshot'].get('sources', {}).values())}
+    states = annotate_states({key: link['snapshot'] for key, link in registered.items()}, conn=conn)
+    for key, state in states.items():
+        registered[key]['snapshot'] = state
     return links
 
 
@@ -113,14 +116,22 @@ class CaseStore:
 
     def get(self, case_id):
         with read_connection() as conn:
-            case = conn.execute(f'SELECT c.*, {_CASE_PROGRESS_COLUMNS} FROM research_cases c WHERE c.id=%s',
-                                [case_id]).fetchone()
+            # Send the independent reads together and fetch after the pipeline synchronizes.
+            with conn.pipeline():
+                case_row = conn.execute(f'SELECT c.*, {_CASE_PROGRESS_COLUMNS} FROM research_cases c WHERE c.id=%s',
+                                        [case_id])
+                investigations = conn.execute('''SELECT * FROM research_case_investigations
+                    WHERE case_id=%s AND archived_at IS NULL ORDER BY linked_at, investigation_id''', [case_id])
+                history = conn.execute('SELECT * FROM research_case_history WHERE case_id=%s ORDER BY id DESC', [case_id])
+                publications = conn.execute('''SELECT * FROM research_case_publications
+                    WHERE case_id=%s ORDER BY revision DESC''', [case_id])
+            case = case_row.fetchone()
             if not case:
                 raise ValueError('Case not found.')
-            case['investigations'] = conn.execute('SELECT * FROM research_case_investigations WHERE case_id=%s AND archived_at IS NULL ORDER BY linked_at, investigation_id', [case_id]).fetchall()
+            case['investigations'] = investigations.fetchall()
             _annotate_links(case['investigations'], conn)
-            case['history'] = conn.execute('SELECT * FROM research_case_history WHERE case_id=%s ORDER BY id DESC', [case_id]).fetchall()
-            case['publications'] = conn.execute('SELECT * FROM research_case_publications WHERE case_id=%s ORDER BY revision DESC', [case_id]).fetchall()
+            case['history'] = history.fetchall()
+            case['publications'] = publications.fetchall()
             return case
 
     def latest_publication(self, case_id):

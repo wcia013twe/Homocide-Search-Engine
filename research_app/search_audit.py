@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from research_app import warehouse
 from research_app.search_provider import SearchResponse
 
 
@@ -88,16 +89,10 @@ class SearchAuditStore:
         return record
 
     def _connection(self):
-        from databricks import sql
-        from databricks.sdk.core import Config
+        return warehouse.connect(self.warehouse_id)
 
-        config = Config()
-        hostname = config.host.removeprefix("https://").removeprefix("http://").rstrip("/")
-        return sql.connect(
-            server_hostname=hostname,
-            http_path=f"/sql/1.0/warehouses/{self.warehouse_id}",
-            credentials_provider=lambda: config.authenticate,
-        )
+    def read_connection(self):
+        return warehouse.read_connection(self.warehouse_id)
 
     def record_triage(self, search_run_id: str, decision: dict) -> str:
         from uuid import UUID

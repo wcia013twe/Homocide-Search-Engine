@@ -23,15 +23,17 @@ class ResearchUITests(unittest.TestCase):
         case_listing = patch("research_app.collaboration.CaseStore.list_cases", return_value=[])
         self.cases = case_listing.start()
         self.addCleanup(case_listing.stop)
-        scopes = patch("research_app.lead_search._available_scopes", return_value=[{"state": "TX", "year": 2021}])
+        scopes = patch("research_app.lead_search._available_scopes", return_value=[
+            {"state": "TX", "year": 2021, "counties": ["Anderson", "Historic District"]}])
         scopes.start()
         self.addCleanup(scopes.stop)
-        totals = patch("research_app.lead_search._county_totals", return_value=[
-            {"county": "Anderson", "status": "Not Started", "total": 1}])
-        self.totals = totals.start()
-        self.addCleanup(totals.stop)
-        rows = patch("research_app.lead_search._lead_page", return_value=[
-            {"Lead": "test-1", "Victim": "Test Victim", "County": "Anderson", "Status": "Not Started", "case_id": None}])
+        self.lead_results = {"total": 1, "not_started": 1, "in_review": 0, "completed": 0, "leads": [
+            {"Lead": "test-1", "Victim": "Test Victim", "County": "Anderson", "Status": "Not Started", "case_id": None}]}
+        empty = {"total": 0, "not_started": 0, "in_review": 0, "completed": 0, "leads": None}
+        def lead_page(state, year, county, page, *, show_map):
+            result = empty if county == "Travis" else self.lead_results
+            return {**result, "county_counts": {"Anderson": 1}} if show_map else result
+        rows = patch("research_app.lead_search._lead_page", side_effect=lead_page)
         self.leads = rows.start()
         self.addCleanup(rows.stop)
         self.app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=30).run()
@@ -47,11 +49,16 @@ class ResearchUITests(unittest.TestCase):
         self.assertFalse(self.app.tabs)
         self.assertEqual(self.app.title[0].value, "Search")
         self.assertTrue(self.app.dataframe)
+        self.leads.assert_called_once_with("TX", 2021, "All counties", 1, show_map=False)
+        self.assertFalse(self.app.get("deck_gl_json_chart"))
+        self.assertIn("Historic District", self.app.selectbox(key="lead_county").options)
         self.assertNotIn("Refresh leads", [button.label for button in self.app.button])
         self.assertNotIn('search_live_query', [field.key for field in self.app.text_area])
 
     def test_county_map_and_dropdown_filter_same_queue(self):
         import json
+        self.app.toggle(key="lead_show_map").set_value(True).run()
+        self.leads.assert_called_with("TX", 2021, "All counties", 1, show_map=True)
         chart = self.app.get("deck_gl_json_chart")[0].proto
         features = json.loads(chart.json)["layers"][0]["data"]
         anderson = next(f for f in features if f["properties"]["NAME"] == "Anderson")
@@ -75,13 +82,24 @@ class ResearchUITests(unittest.TestCase):
         selected.string_value = '{"selection":{"rows":[0],"columns":[],"cells":[]}}'
         self.app._run(states)
 
-    def test_lead_pagination_uses_county_totals_and_resets_on_filter_change(self):
-        self.totals.return_value[0]["total"] = 51
+    def test_lead_pagination_uses_results_total_and_resets_on_filter_change(self):
+        self.lead_results.update(total=51, not_started=51)
         self.app.run()
         self.app.number_input(key="lead_page").set_value(2).run()
-        self.leads.assert_called_with("TX", 2021, "All counties", 2)
+        self.leads.assert_called_with("TX", 2021, "All counties", 2, show_map=False)
         self.app.selectbox(key="lead_county").select("Anderson").run()
-        self.leads.assert_called_with("TX", 2021, "Anderson", 1)
+        self.leads.assert_called_with("TX", 2021, "Anderson", 1, show_map=False)
+
+    def test_lead_pagination_returns_to_last_page_when_results_shrink(self):
+        self.lead_results.update(total=51, not_started=51)
+        self.app.run()
+        self.app.number_input(key="lead_page").set_value(2).run()
+        self.leads.reset_mock()
+        self.lead_results.update(total=1, not_started=1)
+        self.app.run()
+        self.leads.assert_called_once_with("TX", 2021, "All counties", 2, show_map=False)
+        self.assertFalse(self.app.number_input)
+        self.assertTrue(self.app.dataframe)
 
     def test_lead_query_starts_investigation_and_opens_linked_case(self):
         self.select_first_lead()
@@ -99,7 +117,7 @@ class ResearchUITests(unittest.TestCase):
         self.assertEqual(self.app.session_state["case_to_open"], "linked-case")
 
     def test_completed_lead_opens_linked_case_without_new_investigation(self):
-        self.leads.return_value[0].update(Status="Completed", case_id="existing")
+        self.lead_results["leads"][0].update(Status="Completed", case_id="existing")
         self.app.run()
         self.select_first_lead()
         self.assertEqual(self.app.button(key="open_lead_case").label, "Test Victim")
